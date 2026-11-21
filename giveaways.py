@@ -30,7 +30,7 @@ _dirty: set[str] = set()
 
 # Discord allows five message edits per five seconds per channel. Giveaways often
 # share one channel, so space the tick's embed edits out rather than eating 429s.
-_EDIT_SPACING = 1.1
+_EDIT_SPACING = 1.5
 
 
 # --------------------------------------------------------------------------- helpers
@@ -159,8 +159,10 @@ async def _edit_embed(bot: discord.Client, giveaway: dict, view=discord.utils.MI
     channel = bot.get_channel(giveaway["channel_id"]) if giveaway.get("channel_id") else None
     if channel is None or not giveaway.get("message_id"):
         return
+    # Edit through a partial message rather than fetching first: one request per
+    # update instead of two, which halves what the tick spends on Discord's limits.
+    message = channel.get_partial_message(giveaway["message_id"])
     try:
-        message = await channel.fetch_message(giveaway["message_id"])
         if view is discord.utils.MISSING:
             await message.edit(embed=build_embed(giveaway))
         else:

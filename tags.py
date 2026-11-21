@@ -53,8 +53,12 @@ def normalize_name(name: str) -> str | None:
 
 
 def _can_manage(user: discord.abc.User, entry: dict) -> bool:
-    """Tag creators manage their own tags; admins manage all of them."""
-    return user.id == entry.get("author_id") or permissions.is_admin(user)
+    """Tag creators manage their own tags; moderators and admins manage all of them."""
+    return (
+        user.id == entry.get("author_id")
+        or permissions.is_admin(user)
+        or _is_moderator(user)
+    )
 
 
 def _is_moderator(user: discord.abc.User) -> bool:
@@ -237,7 +241,7 @@ async def tag_manage(
         return
     if not _can_manage(interaction.user, entry):
         await interaction.response.send_message(
-            "Only the tag's creator or an admin can manage it.", ephemeral=True
+            "Only the tag's creator, a moderator or an admin can manage it.", ephemeral=True
         )
         return
     await interaction.response.send_message(
@@ -390,7 +394,7 @@ class TagContentModal(discord.ui.Modal):
             return
         if not _can_manage(interaction.user, entry):
             await interaction.response.send_message(
-                "Only the tag's creator or an admin can edit it.", ephemeral=True
+                "Only the tag's creator, a moderator or an admin can edit it.", ephemeral=True
             )
             return
         entry["content"] = text
@@ -462,7 +466,7 @@ class RenameTagModal(discord.ui.Modal, title="Rename tag"):
             return
         if not _can_manage(interaction.user, entry):
             await interaction.response.send_message(
-                "Only the tag's creator or an admin can rename it.", ephemeral=True
+                "Only the tag's creator, a moderator or an admin can rename it.", ephemeral=True
             )
             return
         new_name = normalize_name(self.name_input.value)
@@ -512,7 +516,7 @@ class TagManageView(discord.ui.View):
             return False
         if not _can_manage(interaction.user, entry):
             await interaction.response.send_message(
-                "Only the tag's creator or an admin can manage it.", ephemeral=True
+                "Only the tag's creator, a moderator or an admin can manage it.", ephemeral=True
             )
             return False
         return True
@@ -566,7 +570,7 @@ class ConfirmRemoveView(discord.ui.View):
             return False
         if not _can_manage(interaction.user, entry):
             await interaction.response.send_message(
-                "Only the tag's creator or an admin can remove it.", ephemeral=True
+                "Only the tag's creator, a moderator or an admin can remove it.", ephemeral=True
             )
             return False
         return True

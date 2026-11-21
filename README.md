@@ -68,7 +68,8 @@ administrators — can create tags.
 
 `/tag manage name:test` shows a tag's content, creator, creation date and use count with
 **Ping mentions**, **Edit**, **Rename** and **Remove** buttons, while `/tag list` lists
-every tag. Names are case-insensitive, 1–32 characters, and limited to letters, numbers,
+every tag. A tag can be managed by its creator, the configured moderator role, or
+administrators. Names are case-insensitive, 1–32 characters, and limited to letters, numbers,
 `-` and `_`. If a tag's text contains role or user mentions, creation asks whether those
 mentions should ping when the tag is used; the answer is saved with the tag and can be
 flipped later with **Ping mentions**.
