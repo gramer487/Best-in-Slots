@@ -12,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import applications
+import embeds
 import giveaways
 import modmail
 import permissions
@@ -40,6 +41,7 @@ intents.message_content = True  # needed to read "$close" inside threads
 intents.members = True  # keep the member cache populated for modmail lookups
 bot = commands.Bot(command_prefix=None, intents=intents)
 tags.register(bot)
+embeds.register(bot)
 _status_task: asyncio.Task | None = None
 _lfg_panels_posted = False
 SERVER_TAG_ROLE_ID = 1573159476402462730  # given to members who display the server tag
