@@ -16,6 +16,7 @@ _DEFAULTS = {
     "button_roles": [None, None, None],  # roles behind the 3 self-role buttons
     "ping_roles": [],  # roles LFG posts are allowed to ping
     "admin_role_id": None,  # role allowed to run /setup (in addition to server admins)
+    "command_log_channel_id": None,  # channel that logs every command use
     "threads": {},  # str(thread_id) -> {"created": iso, "host": user_id, "delete_at": iso?}
     "suggestion_channel_id": None,  # channel that receives /suggestion embeds
     "suggestion_ping_role_id": None,  # role pinged for each suggestion

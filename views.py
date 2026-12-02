@@ -787,6 +787,64 @@ class SetupMenuView(AdminOnlyView):
             view=GiveawaySetupView(interaction.guild),
         )
 
+    @discord.ui.button(label="Command log", style=discord.ButtonStyle.blurple, emoji="📜", row=1)
+    async def command_log(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="**Command log setup** — pick the channel that receives every command use.",
+            view=CommandLogSetupView(interaction.guild),
+        )
+
+
+class CommandLogSetupView(AdminOnlyView):
+    """Setup page: channel that receives a log entry for every command use."""
+
+    def __init__(self, guild: discord.Guild):
+        super().__init__(timeout=300)
+        current = (
+            [guild.get_channel(config["command_log_channel_id"])]
+            if config["command_log_channel_id"]
+            and guild.get_channel(config["command_log_channel_id"])
+            else []
+        )
+        self.channel_select = discord.ui.ChannelSelect(
+            placeholder="Channel for the command log",
+            channel_types=[discord.ChannelType.text],
+            min_values=1,
+            max_values=1,
+            row=0,
+            default_values=current,
+        )
+        self.channel_select.callback = self._ack
+        self.add_item(self.channel_select)
+
+    async def _ack(self, interaction: discord.Interaction) -> None:
+        # The select is only read when "Save" is pressed — just acknowledge the pick.
+        await interaction.response.defer()
+
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.grey, row=1)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="**Setup** — what do you want to configure?",
+            view=SetupMenuView(interaction.guild),
+        )
+
+    @discord.ui.button(label="Save command log", style=discord.ButtonStyle.green, row=1)
+    async def save(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        # Untouched selects return empty values — fall back to the shown default.
+        channels = self.channel_select.values or self.channel_select.default_values
+        if not channels:
+            await interaction.response.send_message(
+                "Pick a channel for the command log first.", ephemeral=True
+            )
+            return
+        config["command_log_channel_id"] = channels[0].id
+        save()
+        channel = interaction.guild.get_channel(channels[0].id)
+        await interaction.response.edit_message(
+            content=f"✅ Command logging saved! Every command use is logged in #{channel.name}.",
+            view=None,
+        )
+
 
 class SetupState:
     def __init__(self):

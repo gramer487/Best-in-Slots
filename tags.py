@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
+import time
 
 import discord
 from discord import app_commands
@@ -19,6 +21,9 @@ FLAG_RE = re.compile(r"(?:^|\s)-(c|u)\s+(?:<[#@!&]+)?(\d+)")
 TRIGGER_PREFIX = "."
 # Fixed audit-log channel: every tag create/edit/delete is posted here. Usage isn't.
 TAG_LOG_CHANNEL_ID = 1567214449478336553
+TAG_COOLDOWN_SECONDS = 5
+# user_id -> monotonic time of the last tag use; one cooldown shared by all tags.
+_tag_last_use: dict[int, float] = {}
 
 
 async def _log_tag_change(
@@ -65,7 +70,33 @@ def _is_moderator(user: discord.abc.User) -> bool:
     return isinstance(user, discord.Member) and modmail.is_moderator(user)
 
 
-def build_tag_embed(name: str, entry: dict) -> discord.Embed:
+def _can_use(user: discord.abc.User, entry: dict) -> bool:
+    """Check the tag's optional restriction against the role hierarchy."""
+    role_id = entry.get("role_id")
+    if not role_id:
+        return True
+    if not isinstance(user, discord.Member):
+        return False
+    required = user.guild.get_role(role_id)
+    if required is None:
+        # The configured role was deleted — don't keep the tag locked forever.
+        return True
+    return user.id == user.guild.owner_id or user.top_role.position >= required.position
+
+
+def _cooldown_remaining(user: discord.abc.User) -> float:
+    """Seconds until the user may use another tag; 0 when ready or a moderator."""
+    if _is_moderator(user):
+        return 0.0
+    last = _tag_last_use.get(user.id)
+    if last is None:
+        return 0.0
+    return max(0.0, TAG_COOLDOWN_SECONDS - (time.monotonic() - last))
+
+
+def build_tag_embed(
+    name: str, entry: dict, guild: discord.Guild | None = None
+) -> discord.Embed:
     embed = discord.Embed(
         title=f".{name}"[:256],
         description=entry["content"][:4096],
@@ -81,6 +112,13 @@ def build_tag_embed(name: str, entry: dict) -> discord.Embed:
     embed.add_field(
         name="Pings mentions",
         value="Yes" if entry.get("ping_mentions") else "No",
+        inline=True,
+    )
+    role_id = entry.get("role_id")
+    role = guild.get_role(role_id) if (guild and role_id) else None
+    embed.add_field(
+        name="Usable by",
+        value=f"@{role.name} and above" if role else "Everyone",
         inline=True,
     )
     return embed
@@ -166,6 +204,11 @@ async def handle_message(message: discord.Message) -> bool:
     entry = config["tags"].get(name)
     if entry is None:
         return False
+    if not _can_use(message.author, entry):
+        return True  # restricted tag — ignore the trigger silently
+    if _cooldown_remaining(message.author):
+        return True  # on cooldown — ignore it as well
+    _tag_last_use[message.author.id] = time.monotonic()
     flags = _parse_flags(parts[1]) if len(parts) > 1 else []
     channel_id = next((value for flag, value in flags if flag == "c"), None)
     ping_user_id = next((value for flag, value in flags if flag == "u"), None)
@@ -200,8 +243,13 @@ tag_group = app_commands.Group(name="tag", description="Create, manage and list 
 
 
 @tag_group.command(name="create", description="Create a tag")
-@app_commands.describe(name="Name used to call the tag (for example: test for .test)")
-async def tag_create(interaction: discord.Interaction, name: str) -> None:
+@app_commands.describe(
+    name="Name used to call the tag (for example: test for .test)",
+    role="Optional role allowed to use the tag (that role and above)",
+)
+async def tag_create(
+    interaction: discord.Interaction, name: str, role: discord.Role | None = None
+) -> None:
     if not _is_moderator(interaction.user):
         await interaction.response.send_message(
             "Only moderators can create tags.", ephemeral=True
@@ -219,7 +267,9 @@ async def tag_create(interaction: discord.Interaction, name: str) -> None:
             f"`.{normalized}` already exists.", ephemeral=True
         )
         return
-    await interaction.response.send_modal(TagContentModal(normalized))
+    await interaction.response.send_modal(
+        TagContentModal(normalized, role_id=role.id if role else None)
+    )
 
 
 @tag_group.command(name="manage", description="View and manage a tag")
@@ -245,7 +295,7 @@ async def tag_manage(
         )
         return
     await interaction.response.send_message(
-        embed=build_tag_embed(normalized, entry),
+        embed=build_tag_embed(normalized, entry, interaction.guild),
         view=TagManageView(normalized),
         ephemeral=ephemeral,
     )
@@ -302,6 +352,20 @@ async def tag_use(
             ephemeral=True,
         )
         return
+    if not _can_use(interaction.user, entry):
+        await interaction.response.send_message(
+            "This tag is restricted to a higher role.", ephemeral=True
+        )
+        return
+    remaining = _cooldown_remaining(interaction.user)
+    if remaining:
+        await interaction.response.send_message(
+            f"Tags have a {TAG_COOLDOWN_SECONDS}-second cooldown — "
+            f"try again in {math.ceil(remaining)}s.",
+            ephemeral=True,
+        )
+        return
+    _tag_last_use[interaction.user.id] = time.monotonic()
     if channel is not None and not _is_moderator(interaction.user):
         await interaction.response.send_message(
             "Only moderators can post a tag in another channel.", ephemeral=True
@@ -331,10 +395,12 @@ class TagContentModal(discord.ui.Modal):
         name: str,
         view: TagManageView | None = None,
         existing: str | None = None,
+        role_id: int | None = None,
     ):
         super().__init__(title=(f"Edit tag .{name}" if view else f"Create tag .{name}")[:45])
         self.tag_name = name
         self.manage_view = view
+        self.role_id = role_id
         self.content_input = discord.ui.TextInput(
             label="Content",
             style=discord.TextStyle.paragraph,
@@ -363,6 +429,7 @@ class TagContentModal(discord.ui.Modal):
                 "created": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "uses": 0,
                 "ping_mentions": False,
+                "role_id": self.role_id,
             }
             save()
             await _log_tag_change(
@@ -407,7 +474,8 @@ class TagContentModal(discord.ui.Modal):
             color=discord.Color.orange(),
         )
         await interaction.response.edit_message(
-            embed=build_tag_embed(self.tag_name, entry), view=self.manage_view
+            embed=build_tag_embed(self.tag_name, entry, interaction.guild),
+            view=self.manage_view,
         )
 
 
@@ -493,7 +561,7 @@ class RenameTagModal(discord.ui.Modal, title="Rename tag"):
             )
         self.manage_view.name = new_name
         await interaction.response.edit_message(
-            embed=build_tag_embed(new_name, entry), view=self.manage_view
+            embed=build_tag_embed(new_name, entry, interaction.guild), view=self.manage_view
         )
 
 
@@ -532,7 +600,7 @@ class TagManageView(discord.ui.View):
             "Ping mentions: on" if entry["ping_mentions"] else "Ping mentions: off"
         )
         await interaction.response.edit_message(
-            embed=build_tag_embed(self.name, entry), view=self
+            embed=build_tag_embed(self.name, entry, interaction.guild), view=self
         )
 
     @discord.ui.button(label="Edit", style=discord.ButtonStyle.blurple)
@@ -546,6 +614,17 @@ class TagManageView(discord.ui.View):
     async def rename(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_modal(RenameTagModal(self))
 
+    @discord.ui.button(label="Restrict role", style=discord.ButtonStyle.grey)
+    async def restrict(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content=(
+                f"Pick the minimum role allowed to use **.{self.name}** "
+                "(that role and above), or clear the restriction."
+            ),
+            embed=None,
+            view=TagRoleView(self, interaction.guild),
+        )
+
     @discord.ui.button(label="Remove", style=discord.ButtonStyle.red)
     async def remove(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.edit_message(
@@ -553,6 +632,64 @@ class TagManageView(discord.ui.View):
             embed=None,
             view=ConfirmRemoveView(self),
         )
+
+
+class TagRoleView(discord.ui.View):
+    """Pick the minimum role allowed to use a tag, or clear the restriction."""
+
+    def __init__(self, manage_view: TagManageView, guild: discord.Guild):
+        super().__init__(timeout=300)
+        self.manage_view = manage_view
+        current_id = config["tags"].get(manage_view.name, {}).get("role_id")
+        current = guild.get_role(current_id) if current_id else None
+        self.role_select = discord.ui.RoleSelect(
+            placeholder="Minimum role allowed to use the tag",
+            min_values=1,
+            max_values=1,
+            default_values=[current] if current is not None else [],
+        )
+        self.role_select.callback = self._pick
+        self.add_item(self.role_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        entry = config["tags"].get(self.manage_view.name)
+        if entry is None:
+            await interaction.response.send_message(
+                "That tag no longer exists.", ephemeral=True
+            )
+            return False
+        if not _can_manage(interaction.user, entry):
+            await interaction.response.send_message(
+                "Only the tag's creator, a moderator or an admin can manage it.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def _show_manage(self, interaction: discord.Interaction) -> None:
+        entry = config["tags"][self.manage_view.name]
+        await interaction.response.edit_message(
+            content=None,
+            embed=build_tag_embed(self.manage_view.name, entry, interaction.guild),
+            view=self.manage_view,
+        )
+        self.stop()
+
+    async def _pick(self, interaction: discord.Interaction) -> None:
+        role = self.role_select.values[0]
+        config["tags"][self.manage_view.name]["role_id"] = role.id
+        save()
+        await self._show_manage(interaction)
+
+    @discord.ui.button(label="Clear restriction", style=discord.ButtonStyle.grey)
+    async def clear(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        config["tags"][self.manage_view.name]["role_id"] = None
+        save()
+        await self._show_manage(interaction)
+
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.grey)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._show_manage(interaction)
 
 
 class ConfirmRemoveView(discord.ui.View):
@@ -600,7 +737,7 @@ class ConfirmRemoveView(discord.ui.View):
             return
         await interaction.response.edit_message(
             content=None,
-            embed=build_tag_embed(self.name, entry),
+            embed=build_tag_embed(self.name, entry, interaction.guild),
             view=self.manage_view,
         )
 

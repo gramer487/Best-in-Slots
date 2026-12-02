@@ -45,6 +45,75 @@ embeds.register(bot)
 _status_task: asyncio.Task | None = None
 _lfg_panels_posted = False
 SERVER_TAG_ROLE_ID = 1573159476402462730  # given to members who display the server tag
+# Slash option types that carry a snowflake: render them as mentions in the log.
+_COMMAND_OPTION_MENTIONS = {6: "<@{}>", 7: "<#{}>", 8: "<@&{}>"}
+_command_log_tasks: set[asyncio.Task] = set()
+
+
+def command_details(data: dict) -> tuple[str, list[dict]]:
+    """The full slash command name (with subcommands) and its leaf options."""
+    name = data.get("name", "unknown")
+    options = data.get("options") or []
+    while options and options[0].get("type") in (1, 2):
+        sub = options[0]
+        name = f"{name} {sub['name']}"
+        options = sub.get("options") or []
+    return name, options
+
+
+async def log_command(interaction: discord.Interaction) -> None:
+    """Post who ran which command, where and when, with every parameter."""
+    channel_id = config["command_log_channel_id"]
+    if not channel_id:
+        return
+    try:
+        channel = interaction.guild.get_channel(channel_id) if interaction.guild else None
+        if channel is None:
+            channel = bot.get_channel(channel_id)
+        if channel is None:
+            channel = await bot.fetch_channel(channel_id)
+        name, options = command_details(interaction.data or {})
+        embed = discord.Embed(
+            title=f"/{name}"[:256],
+            color=discord.Color.blurple(),
+            timestamp=interaction.created_at,
+        )
+        embed.add_field(
+            name="User",
+            value=f"{interaction.user.mention} (`{interaction.user.id}`)",
+            inline=True,
+        )
+        embed.add_field(
+            name="Channel",
+            value=getattr(interaction.channel, "mention", None) or "DMs",
+            inline=True,
+        )
+        for option in options:
+            value = option.get("value")
+            if value is None:
+                continue
+            template = _COMMAND_OPTION_MENTIONS.get(option.get("type"))
+            embed.add_field(
+                name=option.get("name", "?")[:256],
+                value=(template.format(value) if template else str(value))[:1024],
+                inline=False,
+            )
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        # Logging must never get in the way of the command itself.
+        print(f"Command log failed: {e}")
+
+
+async def log_commands(interaction: discord.Interaction) -> bool:
+    """Global tree check: log every slash command use without delaying it."""
+    if interaction.type == discord.InteractionType.application_command:
+        task = asyncio.create_task(log_command(interaction))
+        _command_log_tasks.add(task)
+        task.add_done_callback(_command_log_tasks.discard)
+    return True
+
+
+bot.tree.interaction_check = log_commands
 
 
 def get_token() -> str:
