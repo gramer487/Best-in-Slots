@@ -28,9 +28,10 @@ _VALUE_RE = re.compile(r"^(\d+)\s*p?$")
 _entry_cache: dict[str, set[int]] = {}
 _dirty: set[str] = set()
 
-# Discord allows five message edits per five seconds per channel. Giveaways often
-# share one channel, so space the tick's embed edits out rather than eating 429s.
+# Discord allows five message edits per five seconds per channel. All giveaway edits
+# (ticks, ends, rerolls) queue behind one per-channel throttle here.
 _EDIT_SPACING = 1.5
+_last_edit: dict[int, float] = {}
 
 
 # --------------------------------------------------------------------------- helpers
@@ -155,10 +156,26 @@ def _is_due(giveaway: dict, now: dt.datetime) -> bool:
     return now >= dt.datetime.fromisoformat(giveaway["ends_at"])
 
 
+async def _pace(channel_id: int) -> None:
+    """Reserve the next edit slot for a channel, sleeping until it arrives.
+
+    The reservation is made before awaiting, so two edits triggered at once
+    (for example a tick and a manager ending a giveaway) queue up spaced out
+    instead of firing together and eating a 429.
+    """
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    slot = max(now, _last_edit.get(channel_id, 0.0) + _EDIT_SPACING)
+    _last_edit[channel_id] = slot
+    if slot > now:
+        await asyncio.sleep(slot - now)
+
+
 async def _edit_embed(bot: discord.Client, giveaway: dict, view=discord.utils.MISSING) -> None:
     channel = bot.get_channel(giveaway["channel_id"]) if giveaway.get("channel_id") else None
     if channel is None or not giveaway.get("message_id"):
         return
+    await _pace(channel.id)
     # Edit through a partial message rather than fetching first: one request per
     # update instead of two, which halves what the tick spends on Discord's limits.
     message = channel.get_partial_message(giveaway["message_id"])
@@ -224,6 +241,7 @@ async def _refresh_log(bot: discord.Client, giveaway: dict) -> None:
     )
     if channel is None or not giveaway.get("log_message_id"):
         return
+    await _pace(channel.id)
     try:
         message = await channel.fetch_message(giveaway["log_message_id"])
         await message.edit(embed=build_log_embed(giveaway))
@@ -294,23 +312,9 @@ async def tick(bot: discord.Client) -> None:
     """Persist new entries, refresh their counts and end giveaways that are due."""
     now = dt.datetime.now(dt.timezone.utc)
     changed = False
-    last_edit: dict[int, float] = {}
-
-    async def pace(channel_id: int) -> None:
-        # Several giveaways can be dirty in the same channel in one tick; keep
-        # consecutive edits there at least _EDIT_SPACING apart.
-        loop = asyncio.get_running_loop()
-        last = last_edit.get(channel_id)
-        if last is not None:
-            wait = _EDIT_SPACING - (loop.time() - last)
-            if wait > 0:
-                await asyncio.sleep(wait)
-        last_edit[channel_id] = loop.time()
 
     for giveaway_id, giveaway in list(config["giveaways"].items()):
         if giveaway.get("status") == "active" and _is_due(giveaway, now):
-            if giveaway.get("channel_id") and giveaway.get("message_id"):
-                await pace(giveaway["channel_id"])
             await end_giveaway(bot, giveaway_id, giveaway)
             changed = True
             continue
@@ -318,8 +322,6 @@ async def tick(bot: discord.Client) -> None:
             giveaway["entries"] = sorted(_entries(giveaway_id))
             _dirty.discard(giveaway_id)
             changed = True
-            if giveaway.get("channel_id") and giveaway.get("message_id"):
-                await pace(giveaway["channel_id"])
             await _edit_embed(bot, giveaway)
     if changed:
         save()
@@ -481,6 +483,8 @@ class GiveawayRerollView(discord.ui.View):
         giveaway["past_winners"] = sorted(past | set(winners))
         giveaway["entries"] = sorted(entries)
         save()
+        if interaction.channel_id is not None:
+            await _pace(interaction.channel_id)
         try:
             await interaction.message.edit(embed=build_embed(giveaway))
         except discord.HTTPException:
