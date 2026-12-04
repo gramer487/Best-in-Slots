@@ -920,19 +920,23 @@ class ApplicationBuilderView(AdminOnlyView):
         )
         self.ping_select.callback = self._ping_roles_chosen
         self.add_item(self.ping_select)
-        for label, style, callback in (
-            ("Title & description", discord.ButtonStyle.blurple, self._metadata),
-            ("Add question", discord.ButtonStyle.green, self._add_question),
-            ("Remove question", discord.ButtonStyle.grey, self._remove_question),
-            ("Save application", discord.ButtonStyle.green, self._save),
-            ("Cancel", discord.ButtonStyle.grey, self._cancel),
+        for label, style, callback, row in (
+            ("Title & description", discord.ButtonStyle.blurple, self._metadata, 3),
+            ("Add question", discord.ButtonStyle.green, self._add_question, 3),
+            ("Edit question", discord.ButtonStyle.green, self._edit_question, 3),
+            ("Remove question", discord.ButtonStyle.grey, self._remove_question, 3),
+            ("Save application", discord.ButtonStyle.green, self._save, 3),
+            ("Cancel", discord.ButtonStyle.grey, self._cancel, 4),
         ):
-            button = discord.ui.Button(label=label, style=style, row=3)
+            button = discord.ui.Button(label=label, style=style, row=row)
             button.callback = callback
             self.add_item(button)
             if label == "Remove question":
                 self.remove_button = button
+            elif label == "Edit question":
+                self.edit_button = button
         self.remove_button.disabled = not self.questions
+        self.edit_button.disabled = not self.questions
 
     def summary(self) -> str:
         role = self.guild.get_role(self.min_role_id) if self.min_role_id else None
@@ -984,6 +988,14 @@ class ApplicationBuilderView(AdminOnlyView):
 
     async def _add_question(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(QuestionModal(self))
+
+    async def _edit_question(self, interaction: discord.Interaction) -> None:
+        if not self.questions:
+            await interaction.response.send_message(
+                "There are no questions to edit.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(EditQuestionModal(self))
 
     async def _remove_question(self, interaction: discord.Interaction) -> None:
         if not self.questions:
@@ -1149,8 +1161,14 @@ class QuestionModal(discord.ui.Modal, title="Add question"):
             max_length=2000,
             placeholder="Leave empty for a text answer",
         )
+        self.position_input = discord.ui.TextInput(
+            label="Insert after # (empty = bottom, 0 = top)",
+            required=False,
+            max_length=3,
+        )
         self.add_item(self.question_input)
         self.add_item(self.options_input)
+        self.add_item(self.position_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         text = self.question_input.value.strip()
@@ -1163,8 +1181,23 @@ class QuestionModal(discord.ui.Modal, title="Add question"):
         if error:
             await interaction.response.send_message(error, ephemeral=True)
             return
-        self.builder.questions.append({"text": text, "options": options})
+        position = self.position_input.value.strip()
+        if position:
+            try:
+                number = int(position)
+            except ValueError:
+                number = -1
+            if not 0 <= number <= len(self.builder.questions):
+                await interaction.response.send_message(
+                    f"The insert position must be between 0 and {len(self.builder.questions)}.",
+                    ephemeral=True,
+                )
+                return
+        else:
+            number = len(self.builder.questions)
+        self.builder.questions.insert(number, {"text": text, "options": options})
         self.builder.remove_button.disabled = False
+        self.builder.edit_button.disabled = False
         await interaction.response.edit_message(content=self.builder.summary(), view=self.builder)
 
 
@@ -1189,6 +1222,50 @@ class RemoveQuestionModal(discord.ui.Modal, title="Remove question"):
             return
         self.builder.questions.pop(number - 1)
         self.builder.remove_button.disabled = not self.builder.questions
+        self.builder.edit_button.disabled = not self.builder.questions
+        await interaction.response.edit_message(content=self.builder.summary(), view=self.builder)
+
+
+class EditQuestionModal(discord.ui.Modal, title="Edit question"):
+    def __init__(self, builder: ApplicationBuilderView):
+        super().__init__()
+        self.builder = builder
+        self.number_input = discord.ui.TextInput(
+            label=f"Question number (1-{len(builder.questions)})", max_length=3
+        )
+        self.question_input = discord.ui.TextInput(label="Question", max_length=500)
+        self.options_input = discord.ui.TextInput(
+            label="Choices (one per line, optional)",
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=2000,
+            placeholder="Leave empty for a text answer",
+        )
+        self.add_item(self.number_input)
+        self.add_item(self.question_input)
+        self.add_item(self.options_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            number = int(self.number_input.value.strip())
+        except ValueError:
+            number = 0
+        if not 1 <= number <= len(self.builder.questions):
+            await interaction.response.send_message(
+                "That question number doesn't exist.", ephemeral=True
+            )
+            return
+        text = self.question_input.value.strip()
+        if not text:
+            await interaction.response.send_message(
+                "The question can't be empty.", ephemeral=True
+            )
+            return
+        options, error = parse_options(self.options_input.value)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True)
+            return
+        self.builder.questions[number - 1] = {"text": text, "options": options}
         await interaction.response.edit_message(content=self.builder.summary(), view=self.builder)
 
 

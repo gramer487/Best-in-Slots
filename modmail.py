@@ -389,7 +389,8 @@ class MailSelectButton(discord.ui.Button):
                 pass
         await interaction.edit_original_response(
             content=f"Your conversation with **{mail['name']}** is open — "
-            "message me here anytime."
+            "message me here anytime.",
+            view=None,
         )
 
 
