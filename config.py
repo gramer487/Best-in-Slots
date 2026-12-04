@@ -23,7 +23,7 @@ _DEFAULTS = {
     "suggestions": [],  # internal weapon ids already suggested (one per weapon)
     "mail_panel_channel_id": None,  # channel that shows one contact panel per mail
     "mail_log_channel_id": None,  # forum channel that receives closed-mail transcripts
-    # str(mail_id) -> {"name", "description", "ping_role_ids", "access_role_id",
+    # str(mail_id) -> {"name", "description", "ping_role_ids", "access_role_ids",
     #                  "category_id", "panel_message_id"}
     "mails": {},
     "mail_channels": {},  # str(channel_id) -> {"user_id": int, "mail_id": str}

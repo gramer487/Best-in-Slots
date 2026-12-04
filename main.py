@@ -20,7 +20,7 @@ import suggestions
 import tags
 import voicehub
 from config import config, save
-from modmail import MailCloseView, MailPanelView
+from modmail import MailCloseView, MailPanelView, mail_autocomplete
 from suggestions import weapon_autocomplete
 from views import (
     LfgControlView,
@@ -529,6 +529,7 @@ async def watermark(interaction: discord.Interaction, image: discord.Attachment)
     mail="Name of the mail to open (default: the only mail)",
     ephemeral="Only you can see the result (default: yes)",
 )
+@app_commands.autocomplete(mail=mail_autocomplete)
 async def openthread(
     interaction: discord.Interaction,
     userid: str,

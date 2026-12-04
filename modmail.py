@@ -1,6 +1,6 @@
 """Mail: relay DMs between server members and staff, with any number of mail types.
 
-Each mail has its own name, description, ping roles, access role, category and
+Each mail has its own name, description, ping roles, access roles, category and
 contact panel. The panel channel and the log forum are shared by every mail.
 Users contact a mail from its panel or by DMing the bot and picking a mail.
 """
@@ -44,6 +44,17 @@ def find_mail_by_name(name: str) -> tuple[str, dict] | None:
     return None
 
 
+async def mail_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[discord.app_commands.Choice[str]]:
+    wanted = current.casefold()
+    return [
+        discord.app_commands.Choice(name=mail["name"], value=mail["name"])
+        for mail in config["mails"].values()
+        if wanted in mail["name"].casefold()
+    ][:25]
+
+
 def _channel_for_user(user_id: int, mail_id: str) -> int | None:
     """The open channel id for this user and mail, if any."""
     for channel_id, record in config["mail_channels"].items():
@@ -70,25 +81,27 @@ def _open_channels(
 
 
 def is_moderator(member: discord.Member) -> bool:
-    """Administrators and anyone holding a mail's access role."""
+    """Administrators and anyone holding any of a mail's access roles."""
     if member.guild_permissions.administrator:
         return True
     for mail in config["mails"].values():
-        role_id = mail.get("access_role_id")
-        role = member.guild.get_role(role_id) if role_id else None
-        if role is not None and role in member.roles:
-            return True
+        for role_id in mail.get("access_role_ids") or []:
+            role = member.guild.get_role(role_id)
+            if role is not None and role in member.roles:
+                return True
     return False
 
 
 def can_access_mail(member: discord.Member, mail_id: str) -> bool:
-    """Administrators and holders of this mail's access role."""
+    """Administrators and holders of any of this mail's access roles."""
     if member.guild_permissions.administrator:
         return True
     mail = config["mails"].get(mail_id)
-    role_id = mail.get("access_role_id") if mail else None
-    role = member.guild.get_role(role_id) if role_id else None
-    return role is not None and role in member.roles
+    for role_id in (mail or {}).get("access_role_ids") or []:
+        role = member.guild.get_role(role_id)
+        if role is not None and role in member.roles:
+            return True
+    return False
 
 
 async def _ensure_category(
@@ -98,14 +111,21 @@ async def _ensure_category(
     mail = config["mails"].get(mail_id)
     if mail is None:
         return None
-    role = guild.get_role(mail["access_role_id"]) if mail.get("access_role_id") else None
-    if role is None:
+    roles = [
+        role
+        for rid in mail.get("access_role_ids") or []
+        if (role := guild.get_role(rid)) is not None
+    ]
+    if not roles:
         return None
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        role: discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, read_message_history=True
-        ),
+        **{
+            role: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            )
+            for role in roles
+        },
         guild.me: discord.PermissionOverwrite(
             view_channel=True,
             send_messages=True,
@@ -1080,7 +1100,7 @@ class MailDescriptionModal(discord.ui.Modal, title="Mail description"):
 
 
 class MailConfigView(AdminOnlyView):
-    """Setup page for one mail: name, description, ping roles and access role."""
+    """Setup page for one mail: name, description, ping roles and access roles."""
 
     def __init__(self, guild: discord.Guild, mail_id: str | None):
         super().__init__(timeout=300)
@@ -1088,7 +1108,7 @@ class MailConfigView(AdminOnlyView):
         self.mail_id = mail_id if mail_id in config["mails"] else None
         mail = config["mails"].get(self.mail_id) if self.mail_id else None
         self.name = mail["name"] if mail else ""
-        self.description = mail.get("description") if mail else ""
+        self.description = (mail.get("description") or "") if mail else ""
         ping_default = [
             guild.get_role(rid)
             for rid in (mail or {}).get("ping_role_ids", [])
@@ -1101,17 +1121,15 @@ class MailConfigView(AdminOnlyView):
             row=1,
             default_values=ping_default,
         )
-        access_default = (
-            [guild.get_role(mail["access_role_id"])]
-            if mail
-            and mail.get("access_role_id")
-            and guild.get_role(mail["access_role_id"])
-            else []
-        )
+        access_default = [
+            guild.get_role(rid)
+            for rid in (mail or {}).get("access_role_ids", [])
+            if guild.get_role(rid)
+        ]
         self.access_select = discord.ui.RoleSelect(
-            placeholder="Access role (sees this mail's channels)",
+            placeholder="Access roles (see this mail's channels)",
             min_values=0,
-            max_values=1,
+            max_values=10,
             row=2,
             default_values=access_default,
         )
@@ -1136,14 +1154,20 @@ class MailConfigView(AdminOnlyView):
             )
             or "None"
         )
-        access_role = self.guild.get_role(access_ids[0]) if access_ids else None
-        access_text = access_role.mention if access_role else "Not set"
+        access_text = (
+            ", ".join(
+                role.mention
+                for rid in access_ids
+                if (role := self.guild.get_role(rid)) is not None
+            )
+            or "Not set"
+        )
         description = self.description or "(none)"
         return (
             f"**Mail: {self.name or '(new mail)'}**\n"
             f"Description: {description[:900]}\n"
             f"Ping roles: {pings}\n"
-            f"Access role: {access_text}"
+            f"Access roles: {access_text}"
         )
 
     async def _ack(self, interaction: discord.Interaction) -> None:
@@ -1168,13 +1192,13 @@ class MailConfigView(AdminOnlyView):
         access = self.access_select.values or self.access_select.default_values
         if not access:
             await interaction.response.send_message(
-                "Pick the access role for this mail.", ephemeral=True
+                "Pick at least one access role for this mail.", ephemeral=True
             )
             return
-        access_role = guild.get_role(access[0].id)
-        if access_role is None:
+        access_roles = [guild.get_role(role.id) for role in access]
+        if any(role is None for role in access_roles):
             await interaction.response.send_message(
-                "That role doesn't exist anymore.", ephemeral=True
+                "One of those roles doesn't exist anymore.", ephemeral=True
             )
             return
         ping_roles = self.ping_select.values or self.ping_select.default_values
@@ -1188,7 +1212,7 @@ class MailConfigView(AdminOnlyView):
         mail["name"] = self.name.strip()[:100]
         mail["description"] = self.description.strip()[:4000] or None
         mail["ping_role_ids"] = [role.id for role in ping_roles]
-        mail["access_role_id"] = access_role.id
+        mail["access_role_ids"] = [role.id for role in access_roles]
         save()
         # Category creation can take a few seconds — acknowledge first.
         await interaction.response.defer()
