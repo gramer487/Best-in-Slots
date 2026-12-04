@@ -14,6 +14,8 @@ _DEFAULTS = {
     "lfg_message_id": None,
     "status_message_id": None,  # world state embed (arbitration + SP cascade flag)
     "button_roles": [None, None, None],  # roles behind the 3 self-role buttons
+    # str(panel_id) -> {"title", "description", "role_ids", "channel_id", "message_id"}
+    "button_panels": {},
     "ping_roles": [],  # roles LFG posts are allowed to ping
     "admin_role_id": None,  # role allowed to run /setup (in addition to server admins)
     "command_log_channel_id": None,  # channel that logs every command use

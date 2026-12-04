@@ -172,6 +172,16 @@ async def on_ready():
     bot.add_view(LfgControlView())
     if guild is not None:
         bot.add_view(RolePanelView(guild))
+        for panel_id, panel in config["button_panels"].items():
+            roles = [
+                role
+                for rid in panel.get("role_ids", [])
+                if (role := guild.get_role(rid)) is not None
+            ]
+            if roles:
+                bot.add_view(
+                    RolePanelView(guild, roles, custom_prefix=f"br_{panel_id}")
+                )
     bot.add_view(LfgPanelView())
     bot.add_view(voicehub.VoiceControlView())
     applications.register_views(bot)

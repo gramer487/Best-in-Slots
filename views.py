@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import uuid
 
 import aiohttp
 import discord
@@ -63,7 +64,13 @@ def _summary(role, count, duration, region, note) -> str:
 class RolePanelView(discord.ui.View):
     """Embed 1: one button per configured role; pressing it toggles that role."""
 
-    def __init__(self, guild: discord.Guild, roles: list[discord.Role | None] | None = None):
+    def __init__(
+        self,
+        guild: discord.Guild,
+        roles: list[discord.Role | None] | None = None,
+        *,
+        custom_prefix: str = "role_button",
+    ):
         super().__init__(timeout=None)
         if roles is None:
             roles = [guild.get_role(rid) if rid else None for rid in config["button_roles"]]
@@ -75,7 +82,7 @@ class RolePanelView(discord.ui.View):
             button = discord.ui.Button(
                 label=role.name[:80],
                 style=discord.ButtonStyle.blurple,
-                custom_id=f"role_button_{role.id}",
+                custom_id=f"{custom_prefix}_{role.id}",
             )
             button.callback = self._toggle_callback(role.id)
             self.add_item(button)
@@ -785,6 +792,11 @@ class SetupMenuView(AdminOnlyView):
             view=GiveawaySetupView(interaction.guild),
         )
 
+    @discord.ui.button(label="Button roles", style=discord.ButtonStyle.blurple, emoji="🔘", row=1)
+    async def button_roles(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        view = ButtonRolesSetupView(interaction.guild)
+        await interaction.response.edit_message(content=view.content(), view=view)
+
     @discord.ui.button(label="Command log", style=discord.ButtonStyle.blurple, emoji="📜", row=1)
     async def command_log(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.edit_message(
@@ -842,6 +854,275 @@ class CommandLogSetupView(AdminOnlyView):
             content=f"✅ Command logging saved! Every command use is logged in #{channel.name}.",
             view=None,
         )
+
+
+class ButtonRolesSetupView(AdminOnlyView):
+    """Setup page: pick a button-roles panel to configure it, or create a new one."""
+
+    def __init__(self, guild: discord.Guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+        options = [
+            discord.SelectOption(
+                label=panel["title"][:100],
+                description=(panel.get("description") or "")[:100] or None,
+                value=panel_id,
+            )
+            for panel_id, panel in list(config["button_panels"].items())[:24]
+        ]
+        options.append(discord.SelectOption(label="➕ Create a new panel", value="__new__"))
+        self.panel_select = discord.ui.Select(
+            placeholder="Select a panel to configure", options=options, row=0
+        )
+        self.panel_select.callback = self._pick
+        self.add_item(self.panel_select)
+
+    async def _pick(self, interaction: discord.Interaction) -> None:
+        value = self.panel_select.values[0]
+        view = ButtonPanelConfigView(
+            interaction.guild, None if value == "__new__" else value
+        )
+        await interaction.response.edit_message(content=view.summary(), view=view)
+
+    def content(self) -> str:
+        titles = ", ".join(
+            panel["title"] for panel in config["button_panels"].values()
+        )[:1000]
+        return (
+            "**Button roles setup** — select a panel to configure it, or create a new one."
+            + (f"\nActive panels: {titles}" if titles else "\nNo panels yet — create one.")
+        )
+
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.grey, row=1)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="**Setup** — what do you want to configure?",
+            view=SetupMenuView(interaction.guild),
+        )
+
+
+class ButtonPanelConfigView(AdminOnlyView):
+    """Setup page for one button-roles panel: embed text, channel and roles."""
+
+    def __init__(self, guild: discord.Guild, panel_id: str | None):
+        super().__init__(timeout=600)
+        self.guild = guild
+        self.panel_id = panel_id if panel_id in config["button_panels"] else None
+        panel = config["button_panels"].get(self.panel_id) if self.panel_id else None
+        self.title = panel.get("title", "") if panel else ""
+        self.description = (panel.get("description") or "") if panel else ""
+        self.channel_id = panel.get("channel_id") if panel else None
+        self.message_id = panel.get("message_id") if panel else None
+        self.roles = [
+            role
+            for rid in ((panel or {}).get("role_ids") or [])
+            if (role := guild.get_role(rid)) is not None
+        ]
+        channel_default = (
+            [guild.get_channel(self.channel_id)]
+            if self.channel_id and guild.get_channel(self.channel_id)
+            else []
+        )
+        self.channel_select = discord.ui.ChannelSelect(
+            placeholder="Channel to post this panel in",
+            channel_types=[discord.ChannelType.text],
+            min_values=1,
+            max_values=1,
+            row=0,
+            default_values=channel_default,
+        )
+        self.channel_select.callback = self._ack
+        self.add_item(self.channel_select)
+        self.roles_select = discord.ui.RoleSelect(
+            placeholder="Pick roles to add or remove",
+            min_values=1,
+            max_values=25,
+            row=1,
+        )
+        self.roles_select.callback = self._ack
+        self.add_item(self.roles_select)
+
+    async def _ack(self, interaction: discord.Interaction) -> None:
+        # The select is read when a button is pressed — just acknowledge the pick.
+        await interaction.response.defer()
+
+    def summary(self) -> str:
+        channel = self.guild.get_channel(self.channel_id) if self.channel_id else None
+        names = ", ".join(role.name for role in self.roles) or "none"
+        return (
+            f"**Button roles panel: {self.title or '(new panel)'}**\n"
+            f"Description: {self.description or '(none)'}\n"
+            f"Channel: {channel.mention if channel else 'Not set'}\n"
+            f"Buttons ({len(self.roles)}/{MAX_ROLE_BUTTONS}): {names}"
+        )[:2000]
+
+    @discord.ui.button(label="Set title", style=discord.ButtonStyle.blurple, row=2)
+    async def set_title(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(ButtonPanelTitleModal(self))
+
+    @discord.ui.button(label="Set description", style=discord.ButtonStyle.blurple, row=2)
+    async def set_description(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.send_modal(ButtonPanelDescriptionModal(self))
+
+    @discord.ui.button(label="Add selected", style=discord.ButtonStyle.blurple, row=3)
+    async def add_roles(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        picked = self.roles_select.values
+        if not picked:
+            await interaction.response.send_message(
+                "Pick roles in the dropdown first.", ephemeral=True
+            )
+            return
+        known = {role.id for role in self.roles}
+        new = [role for role in picked if role.id not in known]
+        if len(self.roles) + len(new) > MAX_ROLE_BUTTONS:
+            await interaction.response.send_message(
+                f"A panel can hold at most {MAX_ROLE_BUTTONS} buttons — remove some first.",
+                ephemeral=True,
+            )
+            return
+        self.roles.extend(new)
+        await interaction.response.edit_message(content=self.summary(), view=self)
+
+    @discord.ui.button(label="Remove selected", style=discord.ButtonStyle.grey, row=3)
+    async def remove_roles(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        picked = {role.id for role in self.roles_select.values}
+        if not picked:
+            await interaction.response.send_message(
+                "Pick roles in the dropdown first.", ephemeral=True
+            )
+            return
+        self.roles = [role for role in self.roles if role.id not in picked]
+        await interaction.response.edit_message(content=self.summary(), view=self)
+
+    @discord.ui.button(label="Clear all", style=discord.ButtonStyle.grey, row=3)
+    async def clear_roles(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.roles = []
+        await interaction.response.edit_message(content=self.summary(), view=self)
+
+    @discord.ui.button(label="Save & post", style=discord.ButtonStyle.green, row=4)
+    async def save(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not self.title.strip():
+            await interaction.response.send_message(
+                "Set a title for the panel first.", ephemeral=True
+            )
+            return
+        channels = self.channel_select.values or self.channel_select.default_values
+        if not channels:
+            await interaction.response.send_message(
+                "Pick the channel to post the panel in.", ephemeral=True
+            )
+            return
+        if not self.roles:
+            await interaction.response.send_message(
+                "Add at least one role first.", ephemeral=True
+            )
+            return
+        channel = interaction.guild.get_channel(channels[0].id)
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "That channel doesn't exist anymore.", ephemeral=True
+            )
+            return
+        await interaction.response.defer()
+        if self.panel_id is None:
+            self.panel_id = uuid.uuid4().hex[:8]
+            self.message_id = None
+        title = self.title.strip()[:256]
+        embed = discord.Embed(
+            title=title,
+            description=self.description.strip()[:4096] or None,
+            color=discord.Color.blurple(),
+        )
+        view = RolePanelView(
+            interaction.guild, self.roles, custom_prefix=f"br_{self.panel_id}"
+        )
+        old_channel = (
+            interaction.guild.get_channel(self.channel_id) if self.channel_id else None
+        )
+        old_message = None
+        if old_channel is not None and self.message_id:
+            try:
+                old_message = await old_channel.fetch_message(self.message_id)
+            except discord.HTTPException:
+                old_message = None
+        posted = None
+        if old_message is not None and old_channel.id == channel.id:
+            try:
+                await old_message.edit(embed=embed, view=view)
+                posted = old_message
+            except discord.HTTPException:
+                posted = None
+        if posted is None:
+            try:
+                posted = await channel.send(embed=embed, view=view)
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    "I can't post in that channel. Check my Send Messages permission there.",
+                    ephemeral=True,
+                )
+                return
+            # The panel moved channels — clean up the old embed.
+            if old_message is not None:
+                try:
+                    await old_message.delete()
+                except discord.HTTPException:
+                    pass
+        self.channel_id = channel.id
+        self.message_id = posted.id
+        config["button_panels"][self.panel_id] = {
+            "title": title,
+            "description": self.description.strip()[:4000] or None,
+            "role_ids": [role.id for role in self.roles],
+            "channel_id": channel.id,
+            "message_id": posted.id,
+        }
+        save()
+        view = ButtonRolesSetupView(interaction.guild)
+        await interaction.edit_original_response(
+            content="✅ Panel saved.\n\n" + view.content(), view=view
+        )
+
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.grey, row=4)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        view = ButtonRolesSetupView(interaction.guild)
+        await interaction.response.edit_message(content=view.content(), view=view)
+
+
+class ButtonPanelTitleModal(discord.ui.Modal, title="Panel title"):
+    title_input = discord.ui.TextInput(label="Title", max_length=256)
+
+    def __init__(self, view: ButtonPanelConfigView):
+        super().__init__()
+        self.parent_view = view
+        self.title_input.default = view.title or ""
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        self.parent_view.title = str(self.title_input.value).strip()
+        await interaction.response.edit_message(content=self.parent_view.summary())
+
+
+class ButtonPanelDescriptionModal(discord.ui.Modal, title="Panel description"):
+    description_input = discord.ui.TextInput(
+        label="Description",
+        style=discord.TextStyle.paragraph,
+        max_length=4000,
+        required=False,
+    )
+
+    def __init__(self, view: ButtonPanelConfigView):
+        super().__init__()
+        self.parent_view = view
+        self.description_input.default = view.description or ""
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        self.parent_view.description = str(self.description_input.value).strip()
+        await interaction.response.edit_message(content=self.parent_view.summary())
 
 
 class SetupState:
