@@ -21,17 +21,16 @@ _DEFAULTS = {
     "suggestion_channel_id": None,  # channel that receives /suggestion embeds
     "suggestion_ping_role_id": None,  # role pinged for each suggestion
     "suggestions": [],  # internal weapon ids already suggested (one per weapon)
-    "modmail_embed_channel_id": None,  # where the "contact a moderator" panel is posted
-    "modmail_ping_roles": [],  # roles pinged when a new modmail opens
-    "modmail_mod_role_id": None,  # role that sees the modmail category and can reply
-    "modmail_log_channel_id": None,  # forum channel that receives closed-mail transcripts
-    "modmail_category_id": None,  # staff-only category holding the modmail channels
-    "modmail_panel_message_id": None,
-    "modmails": {},  # str(user_id) -> modmail channel id
-    "modmail_closes": {},  # str(channel_id) -> {"user_id", "close_at": iso, "warned": bool}
-    "modmail_alerts": {},  # str(modmail_channel_id) -> [moderator ids pinged on user replies]
-    "modmail_history": {},  # str(user_id) -> [{"thread": forum thread id, "title": ...}]
-    "modmail_last_reply": {},  # str(channel_id) -> ids of the last reply and its moderator
+    "mail_panel_channel_id": None,  # channel that shows one contact panel per mail
+    "mail_log_channel_id": None,  # forum channel that receives closed-mail transcripts
+    # str(mail_id) -> {"name", "description", "ping_role_ids", "access_role_id",
+    #                  "category_id", "panel_message_id"}
+    "mails": {},
+    "mail_channels": {},  # str(channel_id) -> {"user_id": int, "mail_id": str}
+    "mail_closes": {},  # str(channel_id) -> {"user_id", "close_at": iso, "warned": bool}
+    "mail_alerts": {},  # str(mail_channel_id) -> [moderator ids pinged on user replies]
+    "mail_history": {},  # str(user_id) -> [{"thread": forum thread id, "title": ...}]
+    "mail_last_reply": {},  # str(channel_id) -> ids of the last reply and its moderator
     "applications_post_channel_id": None,  # public channel holding the Apply panels
     "applications_review_channel_id": None,  # legacy fallback for apps without their own channel
     "applications_reviewer_role_id": None,  # role that can approve/deny submissions

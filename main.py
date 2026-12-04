@@ -20,7 +20,7 @@ import suggestions
 import tags
 import voicehub
 from config import config, save
-from modmail import ModmailCloseView, ModmailPanelView
+from modmail import MailCloseView, MailPanelView
 from suggestions import weapon_autocomplete
 from views import (
     LfgControlView,
@@ -166,8 +166,9 @@ async def on_ready():
     guild = bot.get_guild(config["guild_id"]) if config["guild_id"] else None
     channel = guild.get_channel(config["channel_id"]) if guild and config["channel_id"] else None
     # Persistent views must be registered after every restart or their buttons die.
-    bot.add_view(ModmailPanelView())
-    bot.add_view(ModmailCloseView())
+    bot.add_view(MailCloseView())
+    for mail_id in list(config["mails"]):
+        bot.add_view(MailPanelView(mail_id))
     bot.add_view(LfgControlView())
     if guild is not None:
         bot.add_view(RolePanelView(guild))
@@ -389,7 +390,7 @@ async def on_message(message: discord.Message):
         return
     if await handle_lfg_command(bot, message):
         return
-    if str(message.channel.id) in {str(cid) for cid in config["modmails"].values()}:
+    if str(message.channel.id) in config["mail_channels"]:
         await modmail.handle_staff(message)
         return
     await tags.handle_message(message)
@@ -522,20 +523,41 @@ async def watermark(interaction: discord.Interaction, image: discord.Attachment)
     )
 
 
-@bot.tree.command(name="openthread", description="Open a modmail with a user")
+@bot.tree.command(name="openthread", description="Open a mail with a user")
 @app_commands.describe(
     userid="ID of the user to contact",
+    mail="Name of the mail to open (default: the only mail)",
     ephemeral="Only you can see the result (default: yes)",
 )
 async def openthread(
-    interaction: discord.Interaction, userid: str, ephemeral: bool = True
+    interaction: discord.Interaction,
+    userid: str,
+    mail: str | None = None,
+    ephemeral: bool = True,
 ) -> None:
     moderator = interaction.user if isinstance(interaction.user, discord.Member) else None
     if interaction.guild is None or moderator is None or not modmail.is_moderator(moderator):
         await interaction.response.send_message(
-            "Only moderators can open a modmail.", ephemeral=True
+            "Only moderators can open a mail.", ephemeral=True
         )
         return
+    if mail is None:
+        if len(config["mails"]) != 1:
+            names = ", ".join(m["name"] for m in config["mails"].values()) or "none configured"
+            await interaction.response.send_message(
+                f"Pick a mail: {names}.", ephemeral=ephemeral
+            )
+            return
+        mail_id, mail_data = next(iter(config["mails"].items()))
+    else:
+        found = modmail.find_mail_by_name(mail)
+        if found is None:
+            names = ", ".join(m["name"] for m in config["mails"].values()) or "none configured"
+            await interaction.response.send_message(
+                f"There's no mail called `{mail}`. Mails: {names}.", ephemeral=ephemeral
+            )
+            return
+        mail_id, mail_data = found
     try:
         target_id = int(userid.strip())
     except ValueError:
@@ -561,16 +583,16 @@ async def openthread(
             "That user isn't in the server.", ephemeral=ephemeral
         )
         return
-    channel, created = await modmail.ensure_modmail_channel(guild, target)
+    channel, created = await modmail.ensure_mail_channel(guild, target, mail_id)
     if channel is None:
         await interaction.followup.send(
-            "Modmail isn't configured yet. Ask an admin to run `/setup`.",
+            "Mail isn't configured yet. Ask an admin to run `/setup`.",
             ephemeral=ephemeral,
         )
         return
     if created:
-        # A staff-initiated mail shouldn't ping the modmail ping roles.
-        await modmail.announce_new_channel(channel, target, ping=False)
+        # A staff-initiated mail shouldn't ping the mail's ping roles.
+        await modmail.announce_new_channel(channel, target, mail_id, ping=False)
     try:
         await target.send(
             "A moderator would like to speak with you. "
@@ -580,9 +602,9 @@ async def openthread(
     except discord.HTTPException:
         dm_note = "\nCouldn't DM them — they may have DMs closed."
     if created:
-        result = f"Opened a modmail with {target.name} ({target.id}): {channel.mention}"
+        result = f"Opened **{mail_data['name']}** with {target.name} ({target.id}): {channel.mention}"
     else:
-        result = f"A modmail with {target.name} ({target.id}) is already open: {channel.mention}"
+        result = f"**{mail_data['name']}** with {target.name} ({target.id}) is already open: {channel.mention}"
     await interaction.followup.send(result + dm_note, ephemeral=ephemeral)
 
 

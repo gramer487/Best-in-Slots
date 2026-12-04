@@ -11,7 +11,7 @@ import discord
 from applications import ApplicationsSetupView
 from config import config, save
 from giveaways import GiveawaySetupView
-from modmail import ModmailSetupView
+from modmail import MailSetupView
 from permissions import AdminOnlyView
 from suggestions import SuggestionSetupView
 from voicehub import VoiceSetupView
@@ -751,12 +751,10 @@ class SetupMenuView(AdminOnlyView):
         view = SetupChannelView(SetupState(), interaction.guild)
         await interaction.response.edit_message(content=view.content(), view=view)
 
-    @discord.ui.button(label="Modmail", style=discord.ButtonStyle.blurple, emoji="📨", row=0)
-    async def modmail(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.edit_message(
-            content="**Modmail setup** — panel channel, ping roles, moderator role and log forum.",
-            view=ModmailSetupView(interaction.guild),
-        )
+    @discord.ui.button(label="Mail", style=discord.ButtonStyle.blurple, emoji="📨", row=0)
+    async def mail(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        view = MailSetupView(interaction.guild)
+        await interaction.response.edit_message(content=view.content(), view=view)
 
     @discord.ui.button(label="Suggestions", style=discord.ButtonStyle.blurple, emoji="💡", row=0)
     async def suggestions(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
