@@ -315,7 +315,9 @@ async def _relay_user_message(
     # Ping moderators who opted into alerts on this mail (restricted so nothing else pings).
     alert_ids = config["mail_alerts"].get(str(channel.id), [])
     ping = " ".join(f"<@{uid}>" for uid in alert_ids) or None
-    mentions = discord.AllowedMentions(users=alert_ids)
+    mentions = discord.AllowedMentions(
+        users=[discord.Object(id=uid) for uid in alert_ids]
+    )
     try:
         await channel.send(
             embed=_user_embed(member, text),
