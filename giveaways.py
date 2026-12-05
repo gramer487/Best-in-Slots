@@ -249,6 +249,35 @@ async def _refresh_log(bot: discord.Client, giveaway: dict) -> None:
         pass
 
 
+async def log_giveaway_edit(
+    bot: discord.Client,
+    giveaway: dict,
+    editor: discord.abc.User,
+    changes: list[tuple[str, str, str]],
+) -> None:
+    """Post an audit entry with every changed field to the giveaway log."""
+    channel_id = giveaway.get("log_channel_id") or config["giveaway_log_channel_id"]
+    channel = bot.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        return
+    embed = discord.Embed(
+        title="Giveaway edited",
+        color=discord.Color(GOLD),
+        timestamp=dt.datetime.now(dt.timezone.utc),
+    )
+    if giveaway.get("jump_url"):
+        embed.url = giveaway["jump_url"]
+        embed.description = f"[Jump to giveaway]({giveaway['jump_url']})"
+    embed.add_field(name="Giveaway", value=giveaway["title"][:1024], inline=False)
+    embed.add_field(name="Edited by", value=f"<@{editor.id}>", inline=True)
+    for label, old, new in changes:
+        embed.add_field(name=label, value=f"{old} → {new}"[:1024], inline=False)
+    try:
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
+
 async def _dm_winners(bot: discord.Client, giveaway: dict) -> None:
     for user_id in giveaway.get("winners", []):
         try:
@@ -501,30 +530,36 @@ class GiveawayRerollView(discord.ui.View):
 
 
 class GiveawayManageView(discord.ui.View):
-    """Ephemeral /giveaway manage page: pick an active giveaway, end it now."""
+    """Ephemeral /giveaway manage page: pick a giveaway, edit it or end it now."""
 
     def __init__(self):
         super().__init__(timeout=1800)
         self.selected: str | None = None
-        active = [
-            (giveaway_id, giveaway)
-            for giveaway_id, giveaway in config["giveaways"].items()
-            if giveaway.get("status") == "active"
-        ]
+        rank = {"active": 0, "ended": 1, "done": 2}
+        ordered = sorted(
+            config["giveaways"].items(),
+            key=lambda pair: pair[1].get("created_at", ""),
+            reverse=True,
+        )
+        # Stable sort keeps the newest-first order inside each status group.
+        ordered.sort(key=lambda pair: rank.get(pair[1].get("status"), 3))
         options = [
             discord.SelectOption(
                 label=giveaway["title"][:100] or "Untitled",
                 value=giveaway_id,
                 description=(
-                    f"{giveaway['winner_count']} winners · "
+                    f"{_giveaway_status(giveaway)} · {giveaway.get('value', 0)} pts · "
                     f"{len(giveaway.get('entries', []))} entries"
                 )[:100],
             )
-            for giveaway_id, giveaway in active[:25]
+            for giveaway_id, giveaway in ordered[:25]
         ]
-        select = discord.ui.Select(placeholder="Pick an active giveaway", options=options)
+        select = discord.ui.Select(placeholder="Pick a giveaway", options=options)
         select.callback = self._picked
         self.add_item(select)
+        edit = discord.ui.Button(label="Edit", style=discord.ButtonStyle.primary, row=1)
+        edit.callback = self._edit
+        self.add_item(edit)
         end = discord.ui.Button(label="End now", style=discord.ButtonStyle.danger, row=1)
         end.callback = self._end_now
         self.add_item(end)
@@ -540,6 +575,22 @@ class GiveawayManageView(discord.ui.View):
     async def _picked(self, interaction: discord.Interaction) -> None:
         self.selected = interaction.data["values"][0]
         await interaction.response.defer()
+
+    async def _edit(self, interaction: discord.Interaction) -> None:
+        if self.selected is None:
+            await interaction.response.send_message(
+                "Pick a giveaway first.", ephemeral=True
+            )
+            return
+        giveaway = config["giveaways"].get(self.selected)
+        if giveaway is None:
+            await interaction.response.send_message(
+                "That giveaway no longer exists.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            GiveawayEditModal(self.selected, giveaway)
+        )
 
     async def _end_now(self, interaction: discord.Interaction) -> None:
         if self.selected is None:
@@ -561,6 +612,172 @@ class GiveawayManageView(discord.ui.View):
         await interaction.followup.send(
             f"Ended **{giveaway['title']}** — winners: {winner_text}", ephemeral=True
         )
+
+
+class GiveawayEditModal(discord.ui.Modal):
+    """Edit a giveaway through a modal; once it has ended only the value changes."""
+
+    def __init__(self, giveaway_id: str, giveaway: dict):
+        self.can_edit_all = giveaway.get("status") not in ("ended", "done")
+        super().__init__(
+            title="Edit giveaway" if self.can_edit_all else "Edit giveaway value"
+        )
+        self.giveaway_id = giveaway_id
+        self.value_input = discord.ui.TextInput(
+            label="Value (host points)",
+            default=str(giveaway.get("value", 0)),
+            max_length=9,
+        )
+        items: list[discord.ui.TextInput] = []
+        if self.can_edit_all:
+            self.title_input = discord.ui.TextInput(
+                label="Title",
+                default=giveaway["title"][:256],
+                max_length=256,
+            )
+            self.host_input = discord.ui.TextInput(
+                label="Host (user ID or mention)",
+                default=f"<@{giveaway['host_id']}>",
+                max_length=100,
+            )
+            self.winners_input = discord.ui.TextInput(
+                label="Winners",
+                default=str(giveaway.get("winner_count", 1)),
+                max_length=3,
+            )
+            self.end_input = discord.ui.TextInput(
+                label="Runs from now (blank = keep)",
+                placeholder="e.g. 2h",
+                required=False,
+                max_length=10,
+            )
+            items += [self.title_input, self.host_input]
+        items.append(self.value_input)
+        if self.can_edit_all:
+            items += [self.winners_input, self.end_input]
+        for item in items:
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        giveaway = config["giveaways"].get(self.giveaway_id)
+        if giveaway is None:
+            await interaction.response.send_message(
+                "That giveaway no longer exists.", ephemeral=True
+            )
+            return
+        # The giveaway may have ended while the modal was open.
+        editable = self.can_edit_all and giveaway.get("status") not in ("ended", "done")
+
+        value = parse_value(self.value_input.value)
+        if value is None:
+            await interaction.response.send_message(
+                "Value must be a positive number, like `150` or `150p`.",
+                ephemeral=True,
+            )
+            return
+
+        if editable:
+            title = self.title_input.value.strip()
+            if not title:
+                await interaction.response.send_message(
+                    "The title can't be empty.", ephemeral=True
+                )
+                return
+            match = re.fullmatch(r"(?:<@!?)?(\d+)>?", self.host_input.value.strip())
+            if match is None:
+                await interaction.response.send_message(
+                    "Host must be a user ID or mention.", ephemeral=True
+                )
+                return
+            host_id = int(match.group(1))
+            winners_raw = self.winners_input.value.strip()
+            if not winners_raw.isdigit() or not 1 <= int(winners_raw) <= 100:
+                await interaction.response.send_message(
+                    "Winners must be a whole number from 1 to 100.", ephemeral=True
+                )
+                return
+            winner_count = int(winners_raw)
+            new_ends = None
+            duration_raw = self.end_input.value.strip()
+            if duration_raw:
+                length = parse_duration(duration_raw)
+                if length is None or length <= dt.timedelta(0):
+                    await interaction.response.send_message(
+                        "End time must look like `30m`, `2h` or `7d`.", ephemeral=True
+                    )
+                    return
+                new_ends = (dt.datetime.now(dt.timezone.utc) + length).isoformat()
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        if editable and host_id != giveaway.get("host_id"):
+            user = interaction.client.get_user(host_id)
+            if user is None:
+                try:
+                    user = await interaction.client.fetch_user(host_id)
+                except discord.HTTPException:
+                    user = None
+            if user is None:
+                await interaction.followup.send(
+                    "Couldn't find a user with that ID — nothing was changed.",
+                    ephemeral=True,
+                )
+                return
+
+        changes: list[tuple[str, str, str]] = []
+        if editable:
+            if title != giveaway.get("title"):
+                changes.append(("Title", giveaway.get("title", "?"), title))
+                giveaway["title"] = title[:256]
+            if host_id != giveaway.get("host_id"):
+                changes.append(
+                    ("Host", f"<@{giveaway.get('host_id')}>", f"<@{host_id}>")
+                )
+                giveaway["host_id"] = host_id
+            if winner_count != giveaway.get("winner_count"):
+                changes.append(
+                    (
+                        "Winners",
+                        str(giveaway.get("winner_count", "?")),
+                        str(winner_count),
+                    )
+                )
+                giveaway["winner_count"] = winner_count
+            if new_ends is not None and new_ends != giveaway.get("ends_at"):
+                old_ts = int(
+                    dt.datetime.fromisoformat(giveaway["ends_at"]).timestamp()
+                )
+                new_ts = int(dt.datetime.fromisoformat(new_ends).timestamp())
+                changes.append(
+                    ("Ends", f"<t:{old_ts}:f>", f"<t:{new_ts}:f>")
+                )
+                giveaway["ends_at"] = new_ends
+        if value != giveaway.get("value"):
+            changes.append(("Value", str(giveaway.get("value", "?")), str(value)))
+            giveaway["value"] = value
+
+        if not changes:
+            await interaction.followup.send("Nothing changed.", ephemeral=True)
+            return
+
+        save()
+        bot = interaction.client
+        if editable and any(label != "Value" for label, _, _ in changes):
+            await _edit_embed(bot, giveaway)
+        await _refresh_log(bot, giveaway)
+        await log_giveaway_edit(bot, giveaway, interaction.user, changes)
+        roles_ok = True
+        if (
+            giveaway.get("status") == "done"
+            and any(label == "Value" for label, _, _ in changes)
+            and interaction.guild is not None
+        ):
+            roles_ok = await apply_host_roles(interaction.guild, giveaway["host_id"])
+        summary = ", ".join(label for label, _, _ in changes)
+        text = f"✅ Updated **{giveaway['title']}** — {summary}."
+        if not roles_ok:
+            text += "\nCouldn't update the host's roles — check my role position."
+        await interaction.followup.send(text, ephemeral=True)
 
 
 # --------------------------------------------------------------------------- /setup page
@@ -1042,22 +1259,20 @@ async def giveaway_create(
     )
 
 
-@giveaway_group.command(name="manage", description="Show active giveaways and end one now")
+@giveaway_group.command(name="manage", description="Show giveaways, edit one or end it now")
 async def giveaway_manage(interaction: discord.Interaction) -> None:
     if interaction.guild is None or not is_manager(interaction.user):
         await interaction.response.send_message(
             "Only giveaway managers can manage giveaways.", ephemeral=True
         )
         return
-    if not any(
-        giveaway.get("status") == "active" for giveaway in config["giveaways"].values()
-    ):
+    if not config["giveaways"]:
         await interaction.response.send_message(
-            "There are no active giveaways.", ephemeral=True
+            "There are no giveaways to manage.", ephemeral=True
         )
         return
     await interaction.response.send_message(
-        "**Active giveaways** — pick one, then **End now**.",
+        "**Giveaways** — pick one, then **Edit** or **End now**.",
         view=GiveawayManageView(),
         ephemeral=True,
     )
