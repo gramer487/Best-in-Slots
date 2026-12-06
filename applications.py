@@ -88,9 +88,12 @@ def build_submission_embeds(sub: dict) -> list[discord.Embed]:
 
 def application_details(guild: discord.Guild, app_id: str, app: dict) -> str:
     role = guild.get_role(app["min_role_id"]) if app.get("min_role_id") else None
+    approval_roles = [guild.get_role(rid) for rid in app.get("approval_role_ids", [])]
+    approval_text = ", ".join(role.name for role in approval_roles if role) or "none"
     lines = [
         f"**{app['title']}** (`{app_id}`)",
         f"**Required role:** {role.name if role else 'missing'}",
+        f"**Roles given on approval:** {approval_text}",
         f"**Description:** {app['description']}",
         "**Questions:**",
     ]
@@ -594,6 +597,9 @@ class ApplicationReviewView(discord.ui.View):
             submission["deny_reason"] = reason
         save()
         guild = interaction.guild
+        if approved:
+            await _apply_approval_roles(guild, submission, interaction)
+            await _log_approval(guild, submission)
         embeds = build_submission_embeds(submission)
         thread = guild.get_channel(int(submission["thread_id"]))
         if thread is None:
@@ -690,6 +696,63 @@ def _find_submission(message_id: int) -> dict | None:
     return None
 
 
+async def _apply_approval_roles(
+    guild: discord.Guild, submission: dict, interaction: discord.Interaction
+) -> None:
+    """Give the applicant the roles configured on the app, reporting anything that failed."""
+    app = config["applications"].get(submission.get("app_id", ""))
+    role_ids = app.get("approval_role_ids", []) if app else []
+    roles = [
+        role
+        for role in (guild.get_role(role_id) for role_id in role_ids)
+        if role is not None and not role.is_default() and not role.managed
+    ]
+    if not roles:
+        return
+    member = guild.get_member(submission["user_id"])
+    if member is None:
+        try:
+            member = await guild.fetch_member(submission["user_id"])
+        except discord.HTTPException:
+            member = None
+    if member is None:
+        note = "The applicant has left the server, so the approval roles weren't given."
+    else:
+        try:
+            await member.add_roles(
+                *roles, reason=f"Application approved: {submission['title']}"
+            )
+            return
+        except discord.HTTPException:
+            note = (
+                "The application was approved but I couldn't give the approval roles — "
+                "check my Manage Roles permission and role position."
+            )
+    try:
+        await interaction.followup.send(note, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+async def _log_approval(guild: discord.Guild, submission: dict) -> None:
+    """Post an approved application to the approval log, linked to its thread."""
+    channel_id = config["applications_log_channel_id"]
+    channel = guild.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        return
+    embed = discord.Embed(
+        title=submission["title"][:256],
+        url=f"https://discord.com/channels/{guild.id}/{submission['thread_id']}",
+        description=f"Approved by <@{submission['reviewer_id']}>",
+        color=discord.Color.green(),
+        timestamp=dt.datetime.now(dt.timezone.utc),
+    )
+    try:
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
+
 def register_views(bot: discord.Client) -> None:
     """Re-attach persistent views after every restart."""
     bot.add_view(ApplicationReviewView())
@@ -753,7 +816,21 @@ class ApplicationsSetupView(AdminOnlyView):
             row=1,
             default_values=reviewer_default,
         )
-        for select in (self.post_select, self.reviewer_select):
+        log_default = (
+            [guild.get_channel(config["applications_log_channel_id"])]
+            if config["applications_log_channel_id"]
+            and guild.get_channel(config["applications_log_channel_id"])
+            else []
+        )
+        self.log_select = discord.ui.ChannelSelect(
+            placeholder="Channel that logs approved applications",
+            channel_types=[discord.ChannelType.text],
+            min_values=0,
+            max_values=1,
+            row=2,
+            default_values=log_default,
+        )
+        for select in (self.post_select, self.reviewer_select, self.log_select):
             select.callback = self._ack
             self.add_item(select)
         for label, style, callback in (
@@ -762,7 +839,7 @@ class ApplicationsSetupView(AdminOnlyView):
             ("Manage applications", discord.ButtonStyle.grey, self._manage),
             ("← Back", discord.ButtonStyle.grey, self._back),
         ):
-            button = discord.ui.Button(label=label, style=style, row=2)
+            button = discord.ui.Button(label=label, style=style, row=3)
             button.callback = callback
             self.add_item(button)
 
@@ -773,6 +850,7 @@ class ApplicationsSetupView(AdminOnlyView):
     async def _save(self, interaction: discord.Interaction) -> None:
         posts = self.post_select.values or self.post_select.default_values
         reviewers = self.reviewer_select.values or self.reviewer_select.default_values
+        logs = self.log_select.values or self.log_select.default_values
         if not posts or not reviewers:
             await interaction.response.send_message(
                 "Pick the post channel and the reviewer role first.", ephemeral=True
@@ -780,7 +858,8 @@ class ApplicationsSetupView(AdminOnlyView):
             return
         post = self.guild.get_channel(posts[0].id)
         reviewer = self.guild.get_role(reviewers[0].id)
-        if post is None or reviewer is None:
+        log = self.guild.get_channel(logs[0].id) if logs else None
+        if post is None or reviewer is None or (logs and log is None):
             await interaction.response.send_message(
                 "Something picked here no longer exists — pick it again.", ephemeral=True
             )
@@ -789,6 +868,7 @@ class ApplicationsSetupView(AdminOnlyView):
         old_post_id = config["applications_post_channel_id"]
         config["applications_post_channel_id"] = post.id
         config["applications_reviewer_role_id"] = reviewer.id
+        config["applications_log_channel_id"] = log.id if log else None
         save()
         note = ""
         if old_post_id != post.id and config["applications"]:
@@ -811,9 +891,11 @@ class ApplicationsSetupView(AdminOnlyView):
                     except discord.HTTPException:
                         pass
             save()
+        log_note = f" Approvals log to {log.mention}." if log else " Approval logging is off."
         await interaction.edit_original_response(
             content=(
-                f"Saved. Panels post in {post.mention}, reviewed with {reviewer.name}.{note}"
+                f"Saved. Panels post in {post.mention}, reviewed with {reviewer.name}."
+                f"{log_note}{note}"
             ),
             view=ApplicationsSetupView(self.guild),
         )
@@ -866,6 +948,7 @@ class ApplicationBuilderView(AdminOnlyView):
             # New apps start at the old global channel, when one was configured before.
             self.review_channel_id: int | None = config["applications_review_channel_id"]
             self.ping_role_ids: list[int] = []
+            self.approval_role_ids: list[int] = []
             self.questions: list[dict] = []
         else:
             self.app_id, app = existing
@@ -876,6 +959,7 @@ class ApplicationBuilderView(AdminOnlyView):
                 app.get("review_channel_id") or config["applications_review_channel_id"]
             )
             self.ping_role_ids = list(app.get("ping_role_ids", []))
+            self.approval_role_ids = list(app.get("approval_role_ids", []))
             self.questions = copy.deepcopy(app["questions"])
         channel_default = (
             [guild.get_channel(self.review_channel_id)]
@@ -920,22 +1004,32 @@ class ApplicationBuilderView(AdminOnlyView):
         )
         self.ping_select.callback = self._ping_roles_chosen
         self.add_item(self.ping_select)
-        for label, style, callback, row in (
-            ("Title & description", discord.ButtonStyle.blurple, self._metadata, 3),
-            ("Add question", discord.ButtonStyle.green, self._add_question, 3),
-            ("Edit question", discord.ButtonStyle.green, self._edit_question, 3),
-            ("Remove question", discord.ButtonStyle.grey, self._remove_question, 3),
-            ("Save application", discord.ButtonStyle.green, self._save, 3),
-            ("Cancel", discord.ButtonStyle.grey, self._cancel, 4),
+        approval_default = [
+            role
+            for role in (guild.get_role(rid) for rid in self.approval_role_ids)
+            if role is not None
+        ][:25]
+        self.approval_select = discord.ui.RoleSelect(
+            placeholder="Roles to give when approved",
+            min_values=0,
+            max_values=25,
+            row=3,
+            default_values=approval_default,
+        )
+        self.approval_select.callback = self._approval_roles_chosen
+        self.add_item(self.approval_select)
+        for label, style, callback in (
+            ("Title & description", discord.ButtonStyle.blurple, self._metadata),
+            ("Add question", discord.ButtonStyle.green, self._add_question),
+            ("Edit / remove question", discord.ButtonStyle.green, self._edit_question),
+            ("Save application", discord.ButtonStyle.green, self._save),
+            ("Cancel", discord.ButtonStyle.grey, self._cancel),
         ):
-            button = discord.ui.Button(label=label, style=style, row=row)
+            button = discord.ui.Button(label=label, style=style, row=4)
             button.callback = callback
             self.add_item(button)
-            if label == "Remove question":
-                self.remove_button = button
-            elif label == "Edit question":
+            if label == "Edit / remove question":
                 self.edit_button = button
-        self.remove_button.disabled = not self.questions
         self.edit_button.disabled = not self.questions
 
     def summary(self) -> str:
@@ -947,12 +1041,15 @@ class ApplicationBuilderView(AdminOnlyView):
         )
         ping_roles = [self.guild.get_role(rid) for rid in self.ping_role_ids]
         ping_text = ", ".join(role.name for role in ping_roles if role) or "*none*"
+        approval_roles = [self.guild.get_role(rid) for rid in self.approval_role_ids]
+        approval_text = ", ".join(role.name for role in approval_roles if role) or "*none*"
         lines = [
             f"**{'Edit' if self.app_id else 'New'} application**",
             f"**Title:** {self.title or '*not set*'}",
             f"**Required role:** {role.name if role else '*not set*'}",
             f"**Submission channel:** {channel.mention if channel else '*not set*'}",
             f"**Ping roles:** {ping_text}",
+            f"**Roles given on approval:** {approval_text}",
             f"**Description:** {self.description or '*not set*'}",
             "**Questions:**",
         ]
@@ -983,6 +1080,10 @@ class ApplicationBuilderView(AdminOnlyView):
         self.ping_role_ids = [role.id for role in self.ping_select.values]
         await interaction.response.edit_message(content=self.summary(), view=self)
 
+    async def _approval_roles_chosen(self, interaction: discord.Interaction) -> None:
+        self.approval_role_ids = [role.id for role in self.approval_select.values]
+        await interaction.response.edit_message(content=self.summary(), view=self)
+
     async def _metadata(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(MetadataModal(self))
 
@@ -996,12 +1097,6 @@ class ApplicationBuilderView(AdminOnlyView):
             )
             return
         await interaction.response.send_modal(EditQuestionModal(self))
-
-    async def _remove_question(self, interaction: discord.Interaction) -> None:
-        if not self.questions:
-            await interaction.response.send_message("There are no questions to remove.", ephemeral=True)
-            return
-        await interaction.response.send_modal(RemoveQuestionModal(self))
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
@@ -1055,6 +1150,7 @@ class ApplicationBuilderView(AdminOnlyView):
                 "min_role_id": self.min_role_id,
                 "review_channel_id": review_channel.id,
                 "ping_role_ids": list(self.ping_role_ids),
+                "approval_role_ids": list(self.approval_role_ids),
                 "questions": copy.deepcopy(self.questions),
                 "panel_message_id": None,
             }
@@ -1094,6 +1190,7 @@ class ApplicationBuilderView(AdminOnlyView):
                 "min_role_id": self.min_role_id,
                 "review_channel_id": review_channel.id,
                 "ping_role_ids": list(self.ping_role_ids),
+                "approval_role_ids": list(self.approval_role_ids),
                 "questions": copy.deepcopy(self.questions),
             }
         )
@@ -1196,33 +1293,7 @@ class QuestionModal(discord.ui.Modal, title="Add question"):
         else:
             number = len(self.builder.questions)
         self.builder.questions.insert(number, {"text": text, "options": options})
-        self.builder.remove_button.disabled = False
         self.builder.edit_button.disabled = False
-        await interaction.response.edit_message(content=self.builder.summary(), view=self.builder)
-
-
-class RemoveQuestionModal(discord.ui.Modal, title="Remove question"):
-    def __init__(self, builder: ApplicationBuilderView):
-        super().__init__()
-        self.builder = builder
-        self.number_input = discord.ui.TextInput(
-            label=f"Question number (1-{len(builder.questions)})", max_length=3
-        )
-        self.add_item(self.number_input)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        try:
-            number = int(self.number_input.value.strip())
-        except ValueError:
-            number = 0
-        if not 1 <= number <= len(self.builder.questions):
-            await interaction.response.send_message(
-                "That question number doesn't exist.", ephemeral=True
-            )
-            return
-        self.builder.questions.pop(number - 1)
-        self.builder.remove_button.disabled = not self.builder.questions
-        self.builder.edit_button.disabled = not self.builder.questions
         await interaction.response.edit_message(content=self.builder.summary(), view=self.builder)
 
 
@@ -1233,7 +1304,11 @@ class EditQuestionModal(discord.ui.Modal, title="Edit question"):
         self.number_input = discord.ui.TextInput(
             label=f"Question number (1-{len(builder.questions)})", max_length=3
         )
-        self.question_input = discord.ui.TextInput(label="Question", max_length=500)
+        self.question_input = discord.ui.TextInput(
+            label="Question (blank = remove this one)",
+            required=False,
+            max_length=500,
+        )
         self.options_input = discord.ui.TextInput(
             label="Choices (one per line, optional)",
             style=discord.TextStyle.paragraph,
@@ -1257,8 +1332,10 @@ class EditQuestionModal(discord.ui.Modal, title="Edit question"):
             return
         text = self.question_input.value.strip()
         if not text:
-            await interaction.response.send_message(
-                "The question can't be empty.", ephemeral=True
+            self.builder.questions.pop(number - 1)
+            self.builder.edit_button.disabled = not self.builder.questions
+            await interaction.response.edit_message(
+                content=self.builder.summary(), view=self.builder
             )
             return
         options, error = parse_options(self.options_input.value)

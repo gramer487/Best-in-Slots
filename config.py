@@ -36,6 +36,7 @@ _DEFAULTS = {
     "applications_post_channel_id": None,  # public channel holding the Apply panels
     "applications_review_channel_id": None,  # legacy fallback for apps without their own channel
     "applications_reviewer_role_id": None,  # role that can approve/deny submissions
+    "applications_log_channel_id": None,  # channel that logs approved applications
     "applications": {},  # str(app_id) -> app definition + panel_message_id
     "application_submissions": {},  # str(thread_id) -> submission record + status
     "tags": {},  # str(name) -> {"content", "author_id", "created": iso, "uses"}

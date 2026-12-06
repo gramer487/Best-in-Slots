@@ -43,9 +43,11 @@ can only be suggested once.
 ## Applications
 
 Staff build applications in `/setup`: title, description, the role required to apply, the
-channel that receives submissions, roles to ping when one arrives, and any number of
-free-text or multiple-choice questions. Each active application gets its own embed with an
-**Apply** button in the post channel.
+channel that receives submissions, roles to ping when one arrives, roles to give the
+applicant when approved, and any number of free-text or multiple-choice questions. Each
+active application gets its own embed with an **Apply** button in the post channel. Setup
+also picks a channel that logs approvals: the application title (linked to its thread) and
+the reviewer, with no denials.
 
 Applying starts a DM conversation: the bot asks the questions one at a time (multiple
 choice uses a dropdown), shows a summary and asks for confirmation, then posts the answers
