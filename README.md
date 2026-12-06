@@ -86,11 +86,20 @@ creations, edits, renames and removals are recorded in a staff log channel; uses
 
 Joining the configured hub voice channel creates a personal channel named
 `<username>'s voice chat` with the hub's permissions, moves the member into it and posts
-an owner-only control panel in its text chat: **Lock/Unlock** (blocks new joins), **Set
-limit** (0–99 users, 0 removes the limit) and **Hide/Unhide**. Lock and Hide deny the role
-chosen in setup, so the owner keeps access. A channel is deleted once everyone leaves it.
-An optional log channel keeps one embed per created channel, edited with every creation
-and button press.
+an owner-only control panel in its text chat. The owner can:
+
+- **Blacklist all** — blocks everyone from joining; **Whitelist all** removes that blanket
+  block again, leaving individual member blacklists in place.
+- **Blacklist user** / **Whitelist user** — pick a member to block or to let in even while
+  the channel is blacklisted to everyone. Blacklisted members already in the channel are
+  moved out.
+- **Transfer owner** — hand the panel to another member; the old owner loses it.
+- **Rename** (100 characters) and **Status** (500 characters, empty clears it).
+- **User limit** — 0–99 users, 0 removes the limit.
+
+The setup page also picks one role that is immune to blacklists and can always join.
+Channels are deleted once everyone leaves them, and an optional log channel keeps one
+embed per created channel, edited with every creation and button press.
 
 ## Giveaways
 

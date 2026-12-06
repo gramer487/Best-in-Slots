@@ -7,15 +7,25 @@ import discord
 from config import config, save
 from permissions import AdminOnlyView
 
-PANEL_TEXT = "**Voice controls** — only the channel owner can use these buttons."
+PANEL_TEXT = (
+    "**Voice controls** — only the channel owner can use these buttons. "
+    "Moderators can always join."
+)
 
 
-def build_control_view(entry: dict) -> "VoiceControlView":
-    """A fresh view so the panel shows the channel's current state."""
-    view = VoiceControlView()
-    view.lock.label = "Unlock" if entry.get("locked") else "Lock"
-    view.hide.label = "Unhide" if entry.get("hidden") else "Hide"
-    return view
+def _mod_role(guild: discord.Guild) -> discord.Role | None:
+    """The role that is immune to blacklists, or None if it was deleted or never set."""
+    if not config["vc_mod_role_id"]:
+        return None
+    return guild.get_role(config["vc_mod_role_id"])
+
+
+async def _allow_voice(channel: discord.VoiceChannel, target) -> None:
+    """Give a member or role view and connect access to the channel."""
+    overwrite = channel.overwrites_for(target)
+    overwrite.view_channel = True
+    overwrite.connect = True
+    await channel.set_permissions(target, overwrite=overwrite)
 
 
 async def _log(channel: discord.VoiceChannel, entry: dict, text: str) -> None:
@@ -51,13 +61,6 @@ async def _log(channel: discord.VoiceChannel, entry: dict, text: str) -> None:
     save()
 
 
-def _restrict_role(guild: discord.Guild) -> discord.Role | None:
-    """The role Lock and Hide deny, or None if it was deleted or never set."""
-    if not config["vc_restrict_role_id"]:
-        return None
-    return guild.get_role(config["vc_restrict_role_id"])
-
-
 async def _control_target(
     interaction: discord.Interaction,
 ) -> tuple[discord.VoiceChannel, dict] | None:
@@ -75,6 +78,177 @@ async def _control_target(
         )
         return None
     return channel, entry
+
+
+async def _blacklist_all(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel,
+    entry: dict,
+) -> str:
+    everyone = channel.guild.default_role
+    overwrite = channel.overwrites_for(everyone)
+    overwrite.connect = False
+    try:
+        await channel.set_permissions(everyone, overwrite=overwrite)
+    except discord.HTTPException as e:
+        return f"Couldn't lock the channel: {e}"
+    failed = []
+    exempt = [channel.guild.get_member(entry["owner_id"]), _mod_role(channel.guild)]
+    for target in exempt:
+        if target is None:
+            continue
+        try:
+            await _allow_voice(channel, target)
+        except discord.HTTPException:
+            failed.append(target.name)
+    await _log(
+        channel,
+        entry,
+        f"{interaction.user} ({interaction.user.id}) blacklisted everyone from {channel.mention}.",
+    )
+    note = f" Couldn't exempt {', '.join(failed)}." if failed else ""
+    return f"Blacklisted everyone from {channel.mention}.{note}"
+
+
+async def _whitelist_all(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel,
+    entry: dict,
+) -> str:
+    everyone = channel.guild.default_role
+    overwrite = channel.overwrites_for(everyone)
+    overwrite.connect = None
+    try:
+        await channel.set_permissions(everyone, overwrite=overwrite)
+    except discord.HTTPException as e:
+        return f"Couldn't unlock the channel: {e}"
+    await _log(
+        channel,
+        entry,
+        f"{interaction.user} ({interaction.user.id}) removed the blanket blacklist "
+        f"on {channel.mention}.",
+    )
+    return f"Removed the blanket blacklist on {channel.mention}."
+
+
+async def _blacklist_user(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel,
+    entry: dict,
+    member: discord.Member,
+) -> str:
+    if member.id == entry["owner_id"]:
+        return "You can't blacklist yourself."
+    if member.bot:
+        return "Bots can't be blacklisted."
+    role = _mod_role(channel.guild)
+    if role is not None and role in member.roles:
+        return f"{member.mention} has {role.mention} and can always join."
+    overwrite = channel.overwrites_for(member)
+    overwrite.connect = False
+    try:
+        await channel.set_permissions(member, overwrite=overwrite)
+    except discord.HTTPException as e:
+        return f"Couldn't blacklist {member.mention}: {e}"
+    note = ""
+    if member in channel.members:
+        try:
+            await member.move_to(None)
+        except discord.HTTPException:
+            note = " I couldn't move them out of the channel."
+    await _log(
+        channel,
+        entry,
+        f"{interaction.user} ({interaction.user.id}) blacklisted {member} ({member.id}) "
+        f"from {channel.mention}.",
+    )
+    return f"Blacklisted {member.mention} from {channel.mention}.{note}"
+
+
+async def _whitelist_user(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel,
+    entry: dict,
+    member: discord.Member,
+) -> str:
+    try:
+        await _allow_voice(channel, member)
+    except discord.HTTPException as e:
+        return f"Couldn't whitelist {member.mention}: {e}"
+    await _log(
+        channel,
+        entry,
+        f"{interaction.user} ({interaction.user.id}) whitelisted {member} ({member.id}) "
+        f"in {channel.mention}.",
+    )
+    return f"Whitelisted {member.mention} — they can join {channel.mention} even when it's locked."
+
+
+async def _transfer_owner(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel,
+    entry: dict,
+    member: discord.Member,
+) -> str:
+    if member.id == entry["owner_id"]:
+        return "You already own this channel."
+    if member.bot:
+        return "Bots can't own a channel."
+    try:
+        await _allow_voice(channel, member)
+    except discord.HTTPException as e:
+        return f"Couldn't transfer ownership: {e}"
+    note = ""
+    old_owner = channel.guild.get_member(entry["owner_id"]) or discord.Object(
+        id=entry["owner_id"]
+    )
+    try:
+        await channel.set_permissions(old_owner, overwrite=None)
+    except discord.HTTPException:
+        note = " I couldn't remove the old owner's channel permissions."
+    entry["owner_id"] = member.id
+    save()
+    await _log(
+        channel,
+        entry,
+        f"{interaction.user} ({interaction.user.id}) transferred ownership of "
+        f"{channel.mention} to {member} ({member.id}).",
+    )
+    return f"{member.mention} now owns {channel.mention} and controls the panel.{note}"
+
+
+async def _sync_mod_role(
+    guild: discord.Guild, role: discord.Role, old_role_id: int | None
+) -> int:
+    """Move the immune role onto active created channels; returns the failure count."""
+    old_role = (
+        guild.get_role(old_role_id)
+        if old_role_id and old_role_id != role.id
+        else None
+    )
+    failures = 0
+    for channel_id in list(config["voice_channels"]):
+        channel = guild.get_channel(int(channel_id))
+        if not isinstance(channel, discord.VoiceChannel):
+            continue
+        try:
+            await _allow_voice(channel, role)
+        except discord.HTTPException:
+            failures += 1
+            continue
+        if old_role is None or old_role not in channel.overwrites:
+            continue
+        cleared = channel.overwrites_for(old_role)
+        cleared.view_channel = None
+        cleared.connect = None
+        try:
+            if cleared.is_empty():
+                await channel.set_permissions(old_role, overwrite=None)
+            else:
+                await channel.set_permissions(old_role, overwrite=cleared)
+        except discord.HTTPException:
+            failures += 1
+    return failures
 
 
 class SetLimitModal(discord.ui.Modal, title="Set user limit"):
@@ -122,95 +296,209 @@ class SetLimitModal(discord.ui.Modal, title="Set user limit"):
         )
 
 
+class RenameModal(discord.ui.Modal, title="Rename voice channel"):
+    name_input = discord.ui.TextInput(label="New name", max_length=100)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        target = await _control_target(interaction)
+        if target is None:
+            return
+        channel, entry = target
+        name = str(self.name_input.value).strip()
+        if not name:
+            await interaction.response.send_message(
+                "Enter a name for the channel.", ephemeral=True
+            )
+            return
+        await interaction.response.defer()
+        try:
+            channel = await channel.edit(name=name)
+        except discord.HTTPException as e:
+            await interaction.followup.send(
+                f"Couldn't rename the channel: {e}", ephemeral=True
+            )
+            return
+        await _log(
+            channel,
+            entry,
+            f"{interaction.user} ({interaction.user.id}) "
+            f"renamed {channel.mention} to **{name}**.",
+        )
+        await interaction.followup.send(f"Renamed the channel to **{name}**.", ephemeral=True)
+
+
+class StatusModal(discord.ui.Modal, title="Set voice channel status"):
+    status_input = discord.ui.TextInput(
+        label="Status",
+        style=discord.TextStyle.paragraph,
+        max_length=500,
+        required=False,
+        placeholder="Leave empty to clear the status",
+    )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        target = await _control_target(interaction)
+        if target is None:
+            return
+        channel, entry = target
+        status = str(self.status_input.value).strip() or None
+        await interaction.response.defer()
+        try:
+            await channel.edit(status=status)
+        except discord.HTTPException as e:
+            await interaction.followup.send(
+                f"Couldn't set the status: {e}", ephemeral=True
+            )
+            return
+        if status is None:
+            await _log(
+                channel,
+                entry,
+                f"{interaction.user} ({interaction.user.id}) "
+                f"cleared the status of {channel.mention}.",
+            )
+            await interaction.followup.send("Status cleared.", ephemeral=True)
+        else:
+            await _log(
+                channel,
+                entry,
+                f"{interaction.user} ({interaction.user.id}) "
+                f"set the status of {channel.mention}: {status}",
+            )
+            await interaction.followup.send("Status set.", ephemeral=True)
+
+
+class UserPickerView(discord.ui.View):
+    """Ephemeral member picker for the blacklist, whitelist and transfer actions."""
+
+    def __init__(self, action: str):
+        super().__init__(timeout=120)
+        self.action = action
+        self.select = discord.ui.UserSelect(
+            placeholder="Pick a member", min_values=1, max_values=1
+        )
+        self.select.callback = self._picked
+        self.add_item(self.select)
+
+    async def _picked(self, interaction: discord.Interaction) -> None:
+        target = await _control_target(interaction)
+        if target is None:
+            return
+        channel, entry = target
+        picked = self.select.values[0] if self.select.values else None
+        if not isinstance(picked, discord.Member):
+            await interaction.response.send_message(
+                "Pick a member of this server.", ephemeral=True
+            )
+            return
+        await interaction.response.defer()
+        if self.action == "blacklist":
+            text = await _blacklist_user(interaction, channel, entry, picked)
+        elif self.action == "whitelist":
+            text = await _whitelist_user(interaction, channel, entry, picked)
+        else:
+            text = await _transfer_owner(interaction, channel, entry, picked)
+        await interaction.edit_original_response(content=text, view=None)
+
+
 class VoiceControlView(discord.ui.View):
     """Owner-only controls posted in every created voice channel's text chat."""
 
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Lock", style=discord.ButtonStyle.grey, custom_id="vc:lock")
-    async def lock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def _pick(self, interaction: discord.Interaction, action: str, prompt: str) -> None:
+        if await _control_target(interaction) is None:
+            return
+        await interaction.response.send_message(
+            prompt, view=UserPickerView(action), ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="Blacklist all", style=discord.ButtonStyle.danger, custom_id="vc:blacklist_all", row=0
+    )
+    async def blacklist_all(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
         target = await _control_target(interaction)
         if target is None:
             return
         channel, entry = target
-        role = _restrict_role(channel.guild)
-        if role is None:
-            await interaction.response.send_message(
-                "The Lock/Hide role was deleted — update VC setup.", ephemeral=True
-            )
-            return
         await interaction.response.defer()
-        entry["locked"] = not entry.get("locked", False)
-        overwrite = channel.overwrites_for(role)
-        overwrite.connect = False if entry["locked"] else None
-        try:
-            await channel.set_permissions(role, overwrite=overwrite)
-        except discord.HTTPException as e:
-            entry["locked"] = not entry["locked"]
-            await interaction.followup.send(
-                f"Couldn't update the channel: {e}", ephemeral=True
-            )
+        text = await _blacklist_all(interaction, channel, entry)
+        await interaction.followup.send(text, ephemeral=True)
+
+    @discord.ui.button(
+        label="Whitelist all", style=discord.ButtonStyle.success, custom_id="vc:whitelist_all", row=0
+    )
+    async def whitelist_all(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        target = await _control_target(interaction)
+        if target is None:
             return
-        save()
-        await _log(
-            channel,
-            entry,
-            f"{interaction.user} ({interaction.user.id}) "
-            f"{'locked' if entry['locked'] else 'unlocked'} {channel.mention}.",
-        )
-        await interaction.edit_original_response(
-            content=PANEL_TEXT, view=build_control_view(entry)
+        channel, entry = target
+        await interaction.response.defer()
+        text = await _whitelist_all(interaction, channel, entry)
+        await interaction.followup.send(text, ephemeral=True)
+
+    @discord.ui.button(
+        label="Blacklist user", style=discord.ButtonStyle.danger, custom_id="vc:blacklist_user", row=0
+    )
+    async def blacklist_user(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._pick(interaction, "blacklist", "Pick the member to blacklist.")
+
+    @discord.ui.button(
+        label="Whitelist user", style=discord.ButtonStyle.success, custom_id="vc:whitelist_user", row=0
+    )
+    async def whitelist_user(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._pick(interaction, "whitelist", "Pick the member to whitelist.")
+
+    @discord.ui.button(
+        label="Transfer owner", style=discord.ButtonStyle.blurple, custom_id="vc:transfer", row=1
+    )
+    async def transfer(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick(
+            interaction,
+            "transfer",
+            "Pick the member who should own this channel instead.",
         )
 
-    @discord.ui.button(label="Set limit", style=discord.ButtonStyle.grey, custom_id="vc:limit")
+    @discord.ui.button(label="Rename", style=discord.ButtonStyle.blurple, custom_id="vc:rename", row=1)
+    async def rename(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if await _control_target(interaction) is None:
+            return
+        await interaction.response.send_modal(RenameModal())
+
+    @discord.ui.button(label="Status", style=discord.ButtonStyle.grey, custom_id="vc:status", row=1)
+    async def status(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if await _control_target(interaction) is None:
+            return
+        await interaction.response.send_modal(StatusModal())
+
+    @discord.ui.button(label="User limit", style=discord.ButtonStyle.grey, custom_id="vc:limit", row=1)
     async def limit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if await _control_target(interaction) is None:
             return
         await interaction.response.send_modal(SetLimitModal())
-
-    @discord.ui.button(label="Hide", style=discord.ButtonStyle.grey, custom_id="vc:hide")
-    async def hide(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        target = await _control_target(interaction)
-        if target is None:
-            return
-        channel, entry = target
-        role = _restrict_role(channel.guild)
-        if role is None:
-            await interaction.response.send_message(
-                "The Lock/Hide role was deleted — update VC setup.", ephemeral=True
-            )
-            return
-        await interaction.response.defer()
-        entry["hidden"] = not entry.get("hidden", False)
-        overwrite = channel.overwrites_for(role)
-        overwrite.view_channel = False if entry["hidden"] else None
-        try:
-            await channel.set_permissions(role, overwrite=overwrite)
-        except discord.HTTPException as e:
-            entry["hidden"] = not entry["hidden"]
-            await interaction.followup.send(
-                f"Couldn't update the channel: {e}", ephemeral=True
-            )
-            return
-        save()
-        await _log(
-            channel,
-            entry,
-            f"{interaction.user} ({interaction.user.id}) "
-            f"{'hid' if entry['hidden'] else 'unhid'} {channel.mention}.",
-        )
-        await interaction.edit_original_response(
-            content=PANEL_TEXT, view=build_control_view(entry)
-        )
 
 
 async def _create_channel(member: discord.Member, hub: discord.VoiceChannel) -> None:
     guild = member.guild
     overwrites = dict(hub.overwrites)
     overwrites[member] = discord.PermissionOverwrite(view_channel=True, connect=True)
+    mod_role = _mod_role(guild)
+    if mod_role is not None:
+        mod_overwrite = overwrites.get(mod_role, discord.PermissionOverwrite())
+        mod_overwrite.view_channel = True
+        mod_overwrite.connect = True
+        overwrites[mod_role] = mod_overwrite
     if guild.me is not None:
-        # The bot must keep seeing and managing the channel after Hide / Lock.
+        # The bot must keep seeing and managing the channel after it is locked.
         overwrites[guild.me] = discord.PermissionOverwrite(
             view_channel=True,
             send_messages=True,
@@ -229,15 +517,13 @@ async def _create_channel(member: discord.Member, hub: discord.VoiceChannel) -> 
     entry = {
         "owner_id": member.id,
         "panel_message_id": None,
-        "locked": False,
-        "hidden": False,
         "log_message_id": None,
     }
     # Track the channel before moving its owner so the empty-channel cleanup works
     # even if they leave straight away.
     config["voice_channels"][str(channel.id)] = entry
     try:
-        panel = await channel.send(PANEL_TEXT, view=build_control_view(entry))
+        panel = await channel.send(PANEL_TEXT, view=VoiceControlView())
         entry["panel_message_id"] = panel.id
     except discord.HTTPException as e:
         print(f"Couldn't post the control panel in {channel}: {e}")
@@ -302,7 +588,7 @@ async def handle_voice_state(
 
 
 class VoiceSetupView(AdminOnlyView):
-    """Setup page: the hub voice channel and an optional activity log channel."""
+    """Setup page: the hub voice channel, an optional log and the blacklist-immune role."""
 
     def __init__(self, guild: discord.Guild):
         super().__init__(timeout=300)
@@ -332,19 +618,19 @@ class VoiceSetupView(AdminOnlyView):
             row=1,
             default_values=log_default,
         )
-        role_default = (
-            [guild.get_role(config["vc_restrict_role_id"])]
-            if config["vc_restrict_role_id"] and guild.get_role(config["vc_restrict_role_id"])
+        mod_default = (
+            [guild.get_role(config["vc_mod_role_id"])]
+            if config["vc_mod_role_id"] and guild.get_role(config["vc_mod_role_id"])
             else []
         )
-        self.role_select = discord.ui.RoleSelect(
-            placeholder="Role that Lock and Hide deny access to",
+        self.mod_select = discord.ui.RoleSelect(
+            placeholder="Role that can always join, even when blacklisted",
             min_values=1,
             max_values=1,
             row=2,
-            default_values=role_default,
+            default_values=mod_default,
         )
-        for select in (self.hub_select, self.log_select, self.role_select):
+        for select in (self.hub_select, self.log_select, self.mod_select):
             select.callback = self._ack
             self.add_item(select)
 
@@ -376,10 +662,10 @@ class VoiceSetupView(AdminOnlyView):
                 "That voice channel doesn't exist anymore.", ephemeral=True
             )
             return
-        roles = self.role_select.values or self.role_select.default_values
+        roles = self.mod_select.values or self.mod_select.default_values
         if not roles:
             await interaction.response.send_message(
-                "Pick the role Lock and Hide should deny.", ephemeral=True
+                "Pick the role that can always join voice channels.", ephemeral=True
             )
             return
         role = guild.get_role(roles[0].id)
@@ -390,13 +676,17 @@ class VoiceSetupView(AdminOnlyView):
             return
         logs = self.log_select.values or self.log_select.default_values
         log_channel = guild.get_channel(logs[0].id) if logs else None
+        old_role_id = config["vc_mod_role_id"]
         config["vc_hub_channel_id"] = hub.id
         config["vc_log_channel_id"] = log_channel.id if log_channel else None
-        config["vc_restrict_role_id"] = role.id
+        config["vc_mod_role_id"] = role.id
         save()
-        await interaction.response.edit_message(
+        await interaction.response.defer()
+        failures = await _sync_mod_role(guild, role, old_role_id)
+        await interaction.edit_original_response(
             content=f"**Voice setup** — hub: {hub.mention}; "
             f"logs: {log_channel.mention if log_channel else 'off'}; "
-            f"Lock/Hide role: {role.mention}.",
+            f"mod role: {role.mention}."
+            + (f" Couldn't update {failures} active channel(s)." if failures else ""),
             view=self,
         )

@@ -42,8 +42,8 @@ _DEFAULTS = {
     "tags": {},  # str(name) -> {"content", "author_id", "created": iso, "uses"}
     "vc_hub_channel_id": None,  # voice channel that creates a personal channel on join
     "vc_log_channel_id": None,  # channel that receives voice create/button activity
-    "vc_restrict_role_id": None,  # role that Lock and Hide deny access to
-    "voice_channels": {},  # str(channel_id) -> {"owner_id", "panel_message_id", "locked", "hidden"}
+    "vc_mod_role_id": None,  # role that is immune to blacklists and can always join
+    "voice_channels": {},  # str(channel_id) -> {"owner_id", "panel_message_id", "log_message_id"}
     "giveaway_channel_id": None,  # default channel giveaways are posted in
     "giveaway_ping_role_id": None,  # role pinged for each new giveaway
     "giveaway_manager_role_id": None,  # role that can create and manage giveaways

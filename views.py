@@ -781,7 +781,7 @@ class SetupMenuView(AdminOnlyView):
     async def voice(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.edit_message(
             content="**Voice setup** — pick the hub voice channel, the activity log "
-            "and the role Lock/Hide deny.",
+            "and the role that can always join (immune to blacklists).",
             view=VoiceSetupView(interaction.guild),
         )
 
