@@ -50,6 +50,26 @@ def resolve_weapon(value: str) -> tuple[str, dict] | None:
     return None
 
 
+class ResetSuggestionsView(discord.ui.View):
+    """Ephemeral confirmation before wiping the already-suggested weapon list."""
+
+    def __init__(self):
+        super().__init__(timeout=60)
+
+    @discord.ui.button(label="Reset", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        count = len(config["suggestions"])
+        config["suggestions"].clear()
+        save()
+        await interaction.response.edit_message(
+            content=f"✅ Reset — all {count} weapons can be suggested again.", view=None
+        )
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(content="Reset cancelled.", view=None)
+
+
 class SuggestionSetupView(AdminOnlyView):
     """Setup page: suggestion channel and the role pinged for new suggestions."""
 
@@ -117,4 +137,19 @@ class SuggestionSetupView(AdminOnlyView):
         await interaction.response.edit_message(
             content=f"✅ Suggestions saved! Posts go to #{channel.name} and ping {role.name}.",
             view=None,
+        )
+
+    @discord.ui.button(label="Reset suggested weapons", style=discord.ButtonStyle.danger, row=2)
+    async def reset(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        count = len(config["suggestions"])
+        if not count:
+            await interaction.response.send_message(
+                "No weapons have been suggested yet — there's nothing to reset.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            f"Reset all {count} suggested weapons? They'll be suggestible again.",
+            view=ResetSuggestionsView(),
+            ephemeral=True,
         )

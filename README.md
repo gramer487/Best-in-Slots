@@ -38,7 +38,8 @@ moment the arbitration rotates or a live cascade expires, and at least every 10 
 
 `/suggestion` autocompletes weapon names and posts an embed titled with the weapon (plus
 the optional note) to the configured channel, pinging the configured role. Each weapon
-can only be suggested once.
+can only be suggested once; administrators can clear the list again with **Reset
+suggested weapons** in `/setup` → Suggestions.
 
 ## Applications
 
