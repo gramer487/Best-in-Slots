@@ -152,21 +152,32 @@ def build_embed(giveaway: dict) -> discord.Embed:
     return embed
 
 
-def build_winners_embed(giveaway: dict) -> discord.Embed:
-    """The follow-up embed under an ended giveaway, showing its current winners."""
-    winners = (
-        ", ".join(f"<@{uid}>" for uid in giveaway.get("winners", [])) or "No entries"
-    )[:1024]
-    embed = discord.Embed(
-        title=f"Winners — {giveaway['title']}"[:256],
-        description=f"**Winners:** {winners}",
-        color=discord.Color.green()
-        if giveaway.get("status") == "done"
-        else discord.Color.red(),
+def _winners_allowed_mentions(giveaway: dict) -> discord.AllowedMentions:
+    """Allow only the winners to be mentioned, so only they are pinged."""
+    winners = [discord.Object(id=uid) for uid in giveaway.get("winners", [])]
+    if not winners:
+        return discord.AllowedMentions.none()
+    return discord.AllowedMentions(
+        everyone=False,
+        users=winners,
+        roles=False,
+        replied_user=False,
     )
-    if giveaway.get("status") == "done":
-        embed.set_footer(text="Marked as done")
-    return embed
+
+
+def build_winners_text(giveaway: dict) -> str:
+    """The winners reply's content, using real mentions so clients resolve the profiles."""
+    header = f"**Winners — {giveaway['title']}**"[:256]
+    mentions = [f"<@{uid}>" for uid in giveaway.get("winners", [])]
+    if not mentions:
+        return f"{header}\nNo entries"
+    text = f"{header}\n{', '.join(mentions)}"
+    if len(text) <= 2000:
+        return text
+    # Drop mentions whole so a truncated one never renders as a broken raw ID.
+    while mentions and len(f"{header}\n{', '.join(mentions)}, …") > 2000:
+        mentions.pop()
+    return f"{header}\n{', '.join(mentions)}, …"
 
 
 def _is_due(giveaway: dict, now: dt.datetime) -> bool:
@@ -205,7 +216,7 @@ async def _edit_embed(bot: discord.Client, giveaway: dict, view=discord.utils.MI
         pass
 
 
-async def _edit_winners_embed(
+async def _edit_winners_message(
     bot: discord.Client, giveaway: dict, view=discord.utils.MISSING
 ) -> None:
     """Edit the winners reply under a giveaway, if one was posted."""
@@ -216,9 +227,16 @@ async def _edit_winners_embed(
     message = channel.get_partial_message(giveaway["winner_message_id"])
     try:
         if view is discord.utils.MISSING:
-            await message.edit(embed=build_winners_embed(giveaway))
+            await message.edit(
+                content=build_winners_text(giveaway),
+                allowed_mentions=_winners_allowed_mentions(giveaway),
+            )
         else:
-            await message.edit(embed=build_winners_embed(giveaway), view=view)
+            await message.edit(
+                content=build_winners_text(giveaway),
+                view=view,
+                allowed_mentions=_winners_allowed_mentions(giveaway),
+            )
     except discord.HTTPException:
         pass
 
@@ -365,19 +383,20 @@ async def _post_winners_reply(
     reply = None
     if channel is not None and giveaway.get("message_id"):
         reference = channel.get_partial_message(giveaway["message_id"])
+        allowed = _winners_allowed_mentions(giveaway)
         try:
             reply = await channel.send(
                 reference=reference,
-                embed=build_winners_embed(giveaway),
+                content=build_winners_text(giveaway),
                 view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
+                allowed_mentions=allowed,
             )
         except discord.HTTPException:
             try:
                 reply = await channel.send(
-                    embed=build_winners_embed(giveaway),
+                    content=build_winners_text(giveaway),
                     view=view,
-                    allowed_mentions=discord.AllowedMentions.none(),
+                    allowed_mentions=allowed,
                 )
             except discord.HTTPException:
                 reply = None
@@ -402,7 +421,7 @@ async def mark_done(
     giveaway["done_by_id"] = done_by.id
     save()
     await _edit_embed(bot, giveaway, view=None)
-    await _edit_winners_embed(bot, giveaway, view=None)
+    await _edit_winners_message(bot, giveaway, view=None)
     await _refresh_log(bot, giveaway)
     return await apply_host_roles(guild, giveaway["host_id"])
 
@@ -582,7 +601,7 @@ class GiveawayRerollView(discord.ui.View):
         giveaway["entries"] = sorted(entries)
         save()
         await _edit_embed(interaction.client, giveaway)
-        await _edit_winners_embed(interaction.client, giveaway)
+        await _edit_winners_message(interaction.client, giveaway)
         await _dm_winners(interaction.client, giveaway)
         noun = "winner" if len(winners) == 1 else "winners"
         await interaction.followup.send(

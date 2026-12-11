@@ -119,11 +119,12 @@ giveaway. Members with the blacklist role can't enter. Entry handling is built f
 — hundreds of entries in a few seconds are fine.
 
 When the duration runs out — or a manager presses **End now** in `/giveaway manage` — the
-embed turns red and lists the winners, the bot posts a second embed with the winners as a
-reply to the giveaway and DMs them. The reply carries **Reroll winners** and **Mark as
-done**; rerolling updates the winners in both embeds, and marking done awards the value to
-the host as points, re-checks their role tier and removes the buttons. Ending a giveaway
-early and marking it done also edit the log entry to show who did it.
+embed turns red and lists the winners, the bot posts a reply that mentions the winners as
+real mentions (so their names resolve even for viewers who haven't cached their profiles)
+and pings them, and also DMs them. The reply carries **Reroll winners** and **Mark as
+done**; rerolling updates the winners in both the embed and the reply, and marking done
+awards the value to the host as points, re-checks their role tier and removes the buttons.
+Ending a giveaway early and marking it done also edit the log entry to show who did it.
 
 `/gwinfo [user]` shows a user's points and lists their giveaways, and administrators can
 revoke or restore the points of a completed giveaway there. `/gwroles` sets three roles
