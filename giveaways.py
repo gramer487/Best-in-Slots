@@ -152,6 +152,23 @@ def build_embed(giveaway: dict) -> discord.Embed:
     return embed
 
 
+def build_winners_embed(giveaway: dict) -> discord.Embed:
+    """The follow-up embed under an ended giveaway, showing its current winners."""
+    winners = (
+        ", ".join(f"<@{uid}>" for uid in giveaway.get("winners", [])) or "No entries"
+    )[:1024]
+    embed = discord.Embed(
+        title=f"Winners — {giveaway['title']}"[:256],
+        description=f"**Winners:** {winners}",
+        color=discord.Color.green()
+        if giveaway.get("status") == "done"
+        else discord.Color.red(),
+    )
+    if giveaway.get("status") == "done":
+        embed.set_footer(text="Marked as done")
+    return embed
+
+
 def _is_due(giveaway: dict, now: dt.datetime) -> bool:
     return now >= dt.datetime.fromisoformat(giveaway["ends_at"])
 
@@ -184,6 +201,24 @@ async def _edit_embed(bot: discord.Client, giveaway: dict, view=discord.utils.MI
             await message.edit(embed=build_embed(giveaway))
         else:
             await message.edit(embed=build_embed(giveaway), view=view)
+    except discord.HTTPException:
+        pass
+
+
+async def _edit_winners_embed(
+    bot: discord.Client, giveaway: dict, view=discord.utils.MISSING
+) -> None:
+    """Edit the winners reply under a giveaway, if one was posted."""
+    channel = bot.get_channel(giveaway["channel_id"]) if giveaway.get("channel_id") else None
+    if channel is None or not giveaway.get("winner_message_id"):
+        return
+    await _pace(channel.id)
+    message = channel.get_partial_message(giveaway["winner_message_id"])
+    try:
+        if view is discord.utils.MISSING:
+            await message.edit(embed=build_winners_embed(giveaway))
+        else:
+            await message.edit(embed=build_winners_embed(giveaway), view=view)
     except discord.HTTPException:
         pass
 
@@ -310,12 +345,48 @@ async def end_giveaway(
     _dirty.discard(giveaway_id)
     save()
     view = GiveawayRerollView(giveaway_id)
-    await _edit_embed(bot, giveaway, view)
+    await _post_winners_reply(bot, giveaway, view)
     bot.add_view(view)
     if ended_by is not None:
         await _refresh_log(bot, giveaway)
     await _dm_winners(bot, giveaway)
     return winners
+
+
+async def _post_winners_reply(
+    bot: discord.Client, giveaway: dict, view: GiveawayRerollView
+) -> None:
+    """Post the winners embed as a reply to the giveaway, and clear the original's buttons.
+
+    If the reply can't be posted, the buttons stay on the original embed so managers
+    can still reroll and finish the giveaway.
+    """
+    channel = bot.get_channel(giveaway["channel_id"]) if giveaway.get("channel_id") else None
+    reply = None
+    if channel is not None and giveaway.get("message_id"):
+        reference = channel.get_partial_message(giveaway["message_id"])
+        try:
+            reply = await channel.send(
+                reference=reference,
+                embed=build_winners_embed(giveaway),
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            try:
+                reply = await channel.send(
+                    embed=build_winners_embed(giveaway),
+                    view=view,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                reply = None
+    if reply is not None:
+        giveaway["winner_message_id"] = reply.id
+        save()
+        await _edit_embed(bot, giveaway, view=None)
+    else:
+        await _edit_embed(bot, giveaway, view=view)
 
 
 async def mark_done(
@@ -330,9 +401,8 @@ async def mark_done(
     giveaway["done_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     giveaway["done_by_id"] = done_by.id
     save()
-    view = GiveawayRerollView(giveaway_id, done=True)
-    await _edit_embed(bot, giveaway, view)
-    bot.add_view(view)
+    await _edit_embed(bot, giveaway, view=None)
+    await _edit_winners_embed(bot, giveaway, view=None)
     await _refresh_log(bot, giveaway)
     return await apply_host_roles(guild, giveaway["host_id"])
 
@@ -433,9 +503,9 @@ class GiveawayLeaveView(discord.ui.View):
 
 
 class GiveawayRerollView(discord.ui.View):
-    """The Reroll and Mark as done buttons under a decided giveaway."""
+    """The Reroll and Mark as done buttons under the winners reply."""
 
-    def __init__(self, giveaway_id: str, done: bool = False):
+    def __init__(self, giveaway_id: str):
         super().__init__(timeout=None)
         self.giveaway_id = giveaway_id
         reroll = discord.ui.Button(
@@ -451,7 +521,6 @@ class GiveawayRerollView(discord.ui.View):
             emoji="✅",
             style=discord.ButtonStyle.success,
             custom_id=f"{DONE_PREFIX}{giveaway_id}",
-            disabled=done,
         )
         finish.callback = self._mark_done
         self.add_item(finish)
@@ -512,12 +581,8 @@ class GiveawayRerollView(discord.ui.View):
         giveaway["past_winners"] = sorted(past | set(winners))
         giveaway["entries"] = sorted(entries)
         save()
-        if interaction.channel_id is not None:
-            await _pace(interaction.channel_id)
-        try:
-            await interaction.message.edit(embed=build_embed(giveaway))
-        except discord.HTTPException:
-            pass
+        await _edit_embed(interaction.client, giveaway)
+        await _edit_winners_embed(interaction.client, giveaway)
         await _dm_winners(interaction.client, giveaway)
         noun = "winner" if len(winners) == 1 else "winners"
         await interaction.followup.send(
@@ -1201,6 +1266,7 @@ async def giveaway_create(
         "image": None,
         "channel_id": target.id,
         "message_id": None,
+        "winner_message_id": None,
         "jump_url": None,
         "created_by_id": interaction.user.id,
         "created_at": now.isoformat(),
@@ -1427,7 +1493,5 @@ def register(bot: discord.Client) -> None:
     for giveaway_id, giveaway in config["giveaways"].items():
         if giveaway.get("status") == "ended":
             bot.add_view(GiveawayRerollView(giveaway_id))
-        elif giveaway.get("status") == "done":
-            bot.add_view(GiveawayRerollView(giveaway_id, done=True))
-        else:
+        elif giveaway.get("status") != "done":
             bot.add_view(GiveawayEntryView(giveaway_id))
