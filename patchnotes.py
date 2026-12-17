@@ -101,8 +101,8 @@ async def check(bot: discord.Client) -> None:
                 timeout=aiohttp.ClientTimeout(total=15)
             ) as session:
                 notes = await fetch_notes(session)
-        except (aiohttp.ClientError, ValueError) as e:
-            print(f"Patch notes fetch failed: {e}")
+        except (aiohttp.ClientError, ValueError, TimeoutError) as e:
+            print(f"Patch notes fetch failed: {e!r}")
             return
         if not notes:
             return
