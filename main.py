@@ -15,6 +15,7 @@ import applications
 import embeds
 import giveaways
 import modmail
+import patchnotes
 import permissions
 import suggestions
 import tags
@@ -232,6 +233,8 @@ async def on_ready():
         check_modmail_closes.start()
     if not giveaway_tick.is_running():
         giveaway_tick.start()
+    if not patchnote_tick.is_running():
+        patchnote_tick.start()
     if not server_tag_role.is_running():
         server_tag_role.start()
     global _status_task
@@ -301,6 +304,12 @@ async def check_modmail_closes():
 async def giveaway_tick():
     """Batch giveaway entries, refresh their counts and end giveaways when due."""
     await giveaways.tick(bot)
+
+
+@tasks.loop(seconds=60)
+async def patchnote_tick():
+    """Check Warframe's patch-notes index for new posts."""
+    await patchnotes.check(bot)
 
 
 @tasks.loop(minutes=5)

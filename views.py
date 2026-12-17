@@ -13,6 +13,7 @@ from applications import ApplicationsSetupView
 from config import config, save
 from giveaways import GiveawaySetupView
 from modmail import MailSetupView
+from patchnotes import PatchNotesSetupView
 from permissions import AdminOnlyView
 from suggestions import SuggestionSetupView
 from voicehub import VoiceSetupView
@@ -802,6 +803,13 @@ class SetupMenuView(AdminOnlyView):
         await interaction.response.edit_message(
             content="**Command log setup** — pick the channel that receives every command use.",
             view=CommandLogSetupView(interaction.guild),
+        )
+
+    @discord.ui.button(label="Patch notes", style=discord.ButtonStyle.blurple, emoji="📰", row=1)
+    async def patch_notes(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="**Patch notes setup** — where Warframe patch notes are posted and which role is pinged.",
+            view=PatchNotesSetupView(interaction.guild),
         )
 
 

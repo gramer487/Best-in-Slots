@@ -49,6 +49,9 @@ _DEFAULTS = {
     "giveaway_manager_role_id": None,  # role that can create and manage giveaways
     "giveaway_blacklist_role_id": None,  # role whose members cannot enter giveaways
     "giveaway_log_channel_id": None,  # channel that logs every created giveaway
+    "patchnote_channel_id": None,  # channel that receives Warframe patch notes
+    "patchnote_ping_role_id": None,  # optional role pinged for each new patch note
+    "patchnotes_seen": [],  # patch-note page links already posted
     "giveaways": {},  # str(giveaway_id) -> giveaway record, entries and winners
     "giveaway_role_tiers": [  # three roles auto-assigned by giveaway host points
         {"role_id": None, "points": None},

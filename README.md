@@ -2,9 +2,10 @@
 
 Best in Slots Bot is a private Discord bot maintained for the Best in Slots community. It
 provides the server's day-to-day tools — self roles, LFG, live world state, weapon
-suggestions, staff applications, tags, personal voice channels, giveaways and
-watermarking — without anything leaving Discord. It is not publicly distributed or
-self-hostable; this document describes what it does and how members and staff use it.
+suggestions, staff applications, tags, personal voice channels, giveaways, Warframe
+patch notes and watermarking — without anything leaving Discord. It is not publicly
+distributed or self-hostable; this document describes what it does and how members and
+staff use it.
 
 ## Self roles
 
@@ -40,6 +41,16 @@ moment the arbitration rotates or a live cascade expires, and at least every 10 
 the optional note) to the configured channel, pinging the configured role. Each weapon
 can only be suggested once; administrators can clear the list again with **Reset
 suggested weapons** in `/setup` → Suggestions.
+
+## Patch notes
+
+The bot checks Warframe's official PC patch-notes list every minute and posts an embed
+for every new patch note and major update. Each embed is credited to **Warframe**, links
+the patch note's title to its page on warframe.com, shows the update's main image, and is
+stamped with the time the bot caught it (the list only exposes release dates, not times).
+Administrators pick the channel and an optional ping role in `/setup` → **Patch notes**;
+when the channel is first set, only the most recent note is posted so the setup can be
+verified, and older notes are skipped.
 
 ## Applications
 
@@ -167,8 +178,9 @@ to make the result visible to the channel.
 
 Everything is configured from inside Discord. `/setup` is limited to administrators and
 the configured admin role and covers the LFG panel, modmail, suggestions, applications and
-their reviewer role, the voice hub, and giveaways — including the giveaway channel, ping
-role, manager role, log channel and blacklist role. `/gwroles` configures the three
+their reviewer role, the voice hub, giveaways — including the giveaway channel, ping
+role, manager role, log channel and blacklist role — and Warframe patch notes, including
+their channel and ping role. `/gwroles` configures the three
 giveaway host tiers, `/gwinfo` reviews a host's points, and `/giveaway manage` ends a
 running giveaway early. `/presence` changes what the bot is shown doing — playing,
 watching, listening or competing — live and across restarts. Members who display the
