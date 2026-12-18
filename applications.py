@@ -401,7 +401,7 @@ class ApplicationConfirmView(discord.ui.View):
                 name=_thread_name(session["title"], self.user),
                 auto_archive_duration=THREAD_ARCHIVE,
             )
-            thread_message = await thread.send(embeds=embeds, view=ApplicationReviewView())
+            thread_message = await thread.send(embeds=embeds)
         except discord.HTTPException:
             if thread is not None:
                 try:
@@ -640,7 +640,7 @@ class ApplicationReviewView(discord.ui.View):
         if thread is not None:
             try:
                 message = await thread.fetch_message(submission["thread_message_id"])
-                await message.edit(embeds=embeds, view=ApplicationReviewView(disabled=True))
+                await message.edit(embeds=embeds, view=None)
                 record_updated = True
             except discord.HTTPException:
                 pass
@@ -760,10 +760,15 @@ async def _log_approval(guild: discord.Guild, submission: dict) -> None:
     channel = guild.get_channel(channel_id) if channel_id else None
     if channel is None:
         return
+    thread_url = f"https://discord.com/channels/{guild.id}/{submission['thread_id']}"
+    applicant = submission.get("user_name", "Unknown")
     embed = discord.Embed(
         title=submission["title"][:256],
-        url=f"https://discord.com/channels/{guild.id}/{submission['thread_id']}",
-        description=f"Approved by <@{submission['reviewer_id']}>",
+        url=thread_url,
+        description=(
+            f"Applicant: [{applicant}]({thread_url})\n"
+            f"Approved by <@{submission['reviewer_id']}>"
+        ),
         color=discord.Color.green(),
         timestamp=dt.datetime.now(dt.timezone.utc),
     )

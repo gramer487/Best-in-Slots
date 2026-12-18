@@ -58,15 +58,16 @@ Staff build applications in `/setup`: title, description, the role required to a
 channel that receives submissions, roles to ping when one arrives, roles to give the
 applicant when approved, and any number of free-text or multiple-choice questions. Each
 active application gets its own embed with an **Apply** button in the post channel. Setup
-also picks a channel that logs approvals: the application title (linked to its thread) and
-the reviewer, with no denials.
+also picks a channel that logs approvals: the application title and applicant, both linked
+to the thread, and the reviewer, with no denials.
 
 Applying starts a DM conversation: the bot asks the questions one at a time (multiple
 choice uses a dropdown), shows a summary and asks for confirmation, then posts the answers
 to that application's submission channel and pings its roles. Images sent in the DM are
-refused with a reply asking for a link instead. The submission also gets a private review
-thread containing the same embed and **Approve**/**Deny** buttons; the ✅/❌ reactions on
-the post are for staff discussion and are not connected to the decision. Only the reviewer
+refused with a reply asking for a link instead. The submission post carries
+**Approve**/**Deny** buttons and gets a private review thread containing the same embed
+without the buttons; the ✅/❌ reactions on both are for staff discussion and are not
+connected to the decision. Only the reviewer
 role picked in setup (or administrators) can decide. Denying opens a modal for a reason,
 which the applicant receives by DM as an anonymous note "from staff" and which is also
 shown in the thread embed. A decision updates the thread embed with the outcome and who
