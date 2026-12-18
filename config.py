@@ -20,9 +20,10 @@ _DEFAULTS = {
     "admin_role_id": None,  # role allowed to run /setup (in addition to server admins)
     "command_log_channel_id": None,  # channel that logs every command use
     "threads": {},  # str(thread_id) -> {"created": iso, "host": user_id, "delete_at": iso?}
-    "suggestion_channel_id": None,  # channel that receives /suggestion embeds
-    "suggestion_ping_role_id": None,  # role pinged for each suggestion
-    "suggestions": [],  # internal weapon ids already suggested (one per weapon)
+    "suggestion_channel_id": None,  # channel that shows the suggestion leaderboard
+    "suggestion_board_message_id": None,  # leaderboard embed message, edited in place
+    "suggestion_done_role_id": None,  # role allowed to use /done (admins can too)
+    "suggestion_role_weights": {},  # str(role_id) -> vote weight (highest role applies)
     "mail_panel_channel_id": None,  # channel that shows one contact panel per mail
     "mail_log_channel_id": None,  # forum channel that receives closed-mail transcripts
     # str(mail_id) -> {"name", "description", "ping_role_ids", "access_role_ids",

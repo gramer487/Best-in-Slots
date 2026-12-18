@@ -10,6 +10,7 @@ import discord
 
 from config import config, save
 from permissions import AdminOnlyView
+from suggestions import sync_weapons
 
 INDEX_URL = "https://www.warframe.com/en/patch-notes/pc/json?page=1"
 SITE_URL = "https://www.warframe.com/en"
@@ -120,6 +121,7 @@ async def check(bot: discord.Client) -> None:
                 return
             config["patchnotes_seen"] = [note["link"] for note in notes]
             save()
+            await sync_weapons()
             return
         seen_set = set(seen)
         unseen = [note for note in notes if note["link"] not in seen_set]
@@ -131,6 +133,8 @@ async def check(bot: discord.Client) -> None:
                 return  # the failed note and everything after it is retried next tick
             seen.append(note["link"])
             save()
+        if unseen:
+            await sync_weapons()
 
 
 def check_soon(bot: discord.Client) -> None:

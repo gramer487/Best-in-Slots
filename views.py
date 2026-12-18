@@ -767,7 +767,8 @@ class SetupMenuView(AdminOnlyView):
     @discord.ui.button(label="Suggestions", style=discord.ButtonStyle.blurple, emoji="💡", row=0)
     async def suggestions(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.edit_message(
-            content="**Suggestion setup** — where suggestion posts go and which role is pinged.",
+            content="**Suggestion setup** — pick the leaderboard channel, the role that "
+            "can use `/done`, and configure vote weights.",
             view=SuggestionSetupView(interaction.guild),
         )
 

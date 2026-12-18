@@ -37,10 +37,18 @@ moment the arbitration rotates or a live cascade expires, and at least every 10 
 
 ## Suggestions
 
-`/suggestion` autocompletes weapon names and posts an embed titled with the weapon (plus
-the optional note) to the configured channel, pinging the configured role. Each weapon
-can only be suggested once; administrators can clear the list again with **Reset
-suggested weapons** in `/setup` → Suggestions.
+`/suggestion` votes for a weapon, autocompleting names from the weapon list. Each member
+can vote once per weapon and cannot change or remove a vote. Votes are private and
+weighted: every member counts as 1 vote, while roles given a custom weight in `/setup` →
+Suggestions count for that many; if a member has several weighted roles the highest one
+applies, and votes are recalculated when their roles change. A single leaderboard embed in
+the configured channel shows the titles of the top 10 active weapons with at least one
+vote (no vote counts), ties broken by the most recent vote, plus a line counting any
+remaining weapons with votes. The embed is updated live in place, at most once every 5
+seconds. The setup also picks a role allowed to use `/done` (administrators can always use
+it): `/done` retires a weapon, deleting its votes, removing it from the leaderboard and
+blocking further votes. **Reset suggested weapons** in `/setup` → Suggestions clears every
+vote and the done list.
 
 ## Patch notes
 
@@ -50,7 +58,9 @@ the patch note's title to its page on warframe.com, shows the update's main imag
 stamped with the time the bot caught it (the list only exposes release dates, not times).
 Administrators pick the channel and an optional ping role in `/setup` → **Patch notes**;
 when the channel is first set, only the most recent note is posted so the setup can be
-verified, and older notes are skipped.
+verified, and older notes are skipped. Whenever a new patch note is posted, the bot also
+refreshes the suggestion weapon list from Warframe's public export and adds any weapons
+it doesn't know yet.
 
 ## Applications
 

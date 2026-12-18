@@ -877,13 +877,19 @@
     "display": "Rauta",
     "type": "shotgun",
     "subclass": "semi_auto",
-    "flags": []
+    "flags": [],
+    "variants": [
+      "rauta_prime"
+    ]
   },
   "steflos": {
     "display": "Steflos",
     "type": "shotgun",
     "subclass": "semi_auto",
-    "flags": []
+    "flags": [],
+    "variants": [
+      "steflos_prime"
+    ]
   },
   "strun": {
     "display": "Strun",
@@ -2343,7 +2349,10 @@
     "display": "Vitrica",
     "type": "melee",
     "subclass": "heavy_blade",
-    "flags": []
+    "flags": [],
+    "variants": [
+      "vitrica_prime"
+    ]
   },
   "war": {
     "display": "War",
@@ -2364,7 +2373,10 @@
     "display": "Corufell",
     "type": "melee",
     "subclass": "heavy_scythe",
-    "flags": []
+    "flags": [],
+    "variants": [
+      "corufell_prime"
+    ]
   },
   "hespar": {
     "display": "Hespar",
@@ -3221,6 +3233,42 @@
     "display": "Vulklok",
     "type": "robotic",
     "subclass": "sniper_auto",
+    "flags": []
+  },
+  "aksondol": {
+    "display": "Aksondol",
+    "type": "secondary",
+    "subclass": "dual_semi",
+    "flags": []
+  },
+  "nunchasa": {
+    "display": "Nunchasa",
+    "type": "bow",
+    "subclass": "charge",
+    "flags": []
+  },
+  "haalvu": {
+    "display": "Haalvu",
+    "type": "rifle",
+    "subclass": "auto",
+    "flags": []
+  },
+  "dabormu": {
+    "display": "Dabormu",
+    "type": "melee",
+    "subclass": "tonfa",
+    "flags": []
+  },
+  "rain_and_shine": {
+    "display": "Rain & Shine",
+    "type": "melee",
+    "subclass": "fist",
+    "flags": []
+  },
+  "vondar": {
+    "display": "Vondar",
+    "type": "shotgun",
+    "subclass": "semi_auto",
     "flags": []
   }
 }

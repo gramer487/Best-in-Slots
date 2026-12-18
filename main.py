@@ -191,6 +191,7 @@ async def on_ready():
         await applications.refresh_panels(bot)
     except Exception as e:
         print(f"Application panel refresh failed: {e}")
+    suggestions.schedule_board_refresh(bot)
     presence = config["presence"]
     await bot.change_presence(
         activity=discord.Activity(
@@ -446,6 +447,17 @@ async def on_member_remove(member):
     await modmail.handle_member_remove(member)
 
 
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    """Rebuild the suggestion leaderboard when a voter's roles change."""
+    if (
+        before.roles != after.roles
+        and config["suggestion_role_weights"]
+        and suggestions.member_has_votes(after.id)
+    ):
+        suggestions.schedule_board_refresh(bot)
+
+
 @bot.tree.command(name="setup", description="Open the bot setup panel")
 @app_commands.describe(ephemeral="Only you can see the setup panel (default: yes)")
 async def setup(interaction: discord.Interaction, ephemeral: bool = True):
@@ -462,12 +474,10 @@ async def setup(interaction: discord.Interaction, ephemeral: bool = True):
     )
 
 
-@bot.tree.command(name="suggestion", description="Suggest a weapon")
-@app_commands.describe(weapon="Weapon to suggest", note="Optional note")
+@bot.tree.command(name="suggestion", description="Vote for a weapon")
+@app_commands.describe(weapon="Weapon to vote for")
 @app_commands.autocomplete(weapon=weapon_autocomplete)
-async def suggestion(
-    interaction: discord.Interaction, weapon: str, note: str | None = None
-) -> None:
+async def suggestion(interaction: discord.Interaction, weapon: str) -> None:
     resolved = suggestions.resolve_weapon(weapon)
     if resolved is None:
         await interaction.response.send_message(
@@ -476,50 +486,56 @@ async def suggestion(
         return
     key, entry = resolved
     display = entry["display"]
-    if key in config["suggestions"]:
-        await interaction.response.send_message(
-            f"**{display}** has already been suggested.", ephemeral=True
-        )
-        return
     channel = (
         interaction.guild.get_channel(config["suggestion_channel_id"])
-        if config["suggestion_channel_id"]
+        if interaction.guild is not None and config["suggestion_channel_id"]
         else None
     )
-    role = (
-        interaction.guild.get_role(config["suggestion_ping_role_id"])
-        if config["suggestion_ping_role_id"]
-        else None
-    )
-    if channel is None or role is None:
+    if channel is None:
         await interaction.response.send_message(
             "Suggestions aren't configured yet. Ask an admin to run `/setup`.", ephemeral=True
         )
         return
-    embed = discord.Embed(title=display, color=discord.Color.blurple())
-    if note and note.strip():
-        embed.description = note.strip()[:4096]
-    embed.add_field(name="Suggested by", value=f"<@!{interaction.user.id}>", inline=False)
-    # Posting can take a moment — acknowledge while it happens.
-    await interaction.response.defer(ephemeral=True)
-    # Reserve the weapon before the network call so two people can't suggest it at once.
-    config["suggestions"].append(key)
-    save()
-    try:
-        await channel.send(
-            content=role.mention,
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions(roles=[role]),
+    status = suggestions.cast_vote(key, interaction.user.id)
+    if status == "done":
+        await interaction.response.send_message(
+            f"**{display}** has already been done.", ephemeral=True
         )
-    except discord.HTTPException:
-        config["suggestions"].remove(key)
-        save()
-        await interaction.followup.send(
-            "I couldn't post the suggestion — check my permissions in that channel.",
+        return
+    if status == "duplicate":
+        await interaction.response.send_message(
+            f"You've already voted for **{display}**.", ephemeral=True
+        )
+        return
+    suggestions.schedule_board_refresh(interaction.client)
+    await interaction.response.send_message(f"✅ Voted for **{display}**.", ephemeral=True)
+
+
+@bot.tree.command(name="done", description="Mark a weapon suggestion as done")
+@app_commands.describe(weapon="Weapon to mark as done")
+@app_commands.autocomplete(weapon=weapon_autocomplete)
+async def done(interaction: discord.Interaction, weapon: str) -> None:
+    if not suggestions.can_mark_done(interaction.user):
+        await interaction.response.send_message(
+            "You need the configured /done role or Administrator permission to use this.",
             ephemeral=True,
         )
         return
-    await interaction.followup.send(f"✅ Successfully suggested **{display}**.", ephemeral=True)
+    resolved = suggestions.resolve_weapon(weapon)
+    if resolved is None:
+        await interaction.response.send_message(
+            "That weapon isn't on the list — pick one from the autocomplete.", ephemeral=True
+        )
+        return
+    key, entry = resolved
+    display = entry["display"]
+    if not suggestions.mark_done(key):
+        await interaction.response.send_message(
+            f"**{display}** is already marked as done.", ephemeral=True
+        )
+        return
+    suggestions.schedule_board_refresh(interaction.client)
+    await interaction.response.send_message(f"✅ Marked **{display}** as done.", ephemeral=True)
 
 
 @bot.tree.command(
