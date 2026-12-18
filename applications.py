@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime as dt
 import uuid
@@ -17,10 +18,52 @@ REVIEW_APPROVE_ID = "application_approve"
 REVIEW_DENY_ID = "application_deny"
 THREAD_ARCHIVE = 10080  # 7 days, Discord's maximum
 SESSION_TIMEOUT = dt.timedelta(minutes=30)
+WARN_BEFORE = dt.timedelta(minutes=10)
 MAX_CHOICES = 25
 
 # user_id -> live DM session (not persisted; a restart drops half-filled applications)
 _sessions: dict[int, dict] = {}
+
+
+def _cancel_timer(session: dict) -> None:
+    timer = session.get("timer")
+    if timer is not None and not timer.done():
+        timer.cancel()
+
+
+def _drop_session(user_id: int) -> None:
+    session = _sessions.pop(user_id, None)
+    if session is not None:
+        _cancel_timer(session)
+
+
+def _restart_timer(user: discord.abc.User, session: dict) -> None:
+    """Restart the inactivity timeout: warn at 10 minutes left, expire at 30."""
+    _cancel_timer(session)
+    session["updated"] = dt.datetime.now(dt.timezone.utc)
+    session["timer"] = asyncio.create_task(_session_timer(user, session))
+
+
+async def _session_timer(user: discord.abc.User, session: dict) -> None:
+    try:
+        await asyncio.sleep((SESSION_TIMEOUT - WARN_BEFORE).total_seconds())
+        if _sessions.get(user.id) is not session:
+            return
+        try:
+            await user.send("You have 10 minutes left before this application times out.")
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(WARN_BEFORE.total_seconds())
+    except asyncio.CancelledError:
+        return
+    if _sessions.get(user.id) is not session:
+        return
+    _sessions.pop(user.id, None)
+    session["timer"] = None
+    try:
+        await user.send("This application timed out. Press Apply to start again.")
+    except discord.HTTPException:
+        pass
 
 
 # --------------------------------------------------------------------------- data helpers
@@ -172,7 +215,6 @@ async def _advance(user: discord.abc.User, session: dict) -> None:
     # Block a second DM that arrives while the next question is being sent.
     session["state"] = "processing"
     session["index"] += 1
-    session["updated"] = dt.datetime.now(dt.timezone.utc)
     try:
         if session["index"] >= len(session["questions"]):
             session["state"] = "confirm"
@@ -181,7 +223,9 @@ async def _advance(user: discord.abc.User, session: dict) -> None:
             await _send_question(user, session)
     except discord.HTTPException:
         # The user closed DMs mid-application — drop it rather than stay stuck.
-        _sessions.pop(user.id, None)
+        _drop_session(user.id)
+        return
+    _restart_timer(user, session)
 
 
 async def handle_dm(message: discord.Message) -> bool:
@@ -191,7 +235,7 @@ async def handle_dm(message: discord.Message) -> bool:
         return False
     content = message.content.strip()
     if content.lower() == "cancel":
-        _sessions.pop(message.author.id, None)
+        _drop_session(message.author.id)
         await message.channel.send("Application cancelled.")
         return True
     if any(
@@ -208,7 +252,6 @@ async def handle_dm(message: discord.Message) -> bool:
             await message.channel.send("Please send a text answer, or type `cancel` to stop.")
             return True
         session["answers"].append(content[:2000])
-        session["updated"] = dt.datetime.now(dt.timezone.utc)
         await _advance(message.author, session)
         return True
     if session["state"] == "choice":
@@ -229,7 +272,7 @@ class ChoiceView(discord.ui.View):
     """Dropdown for one multiple-choice question in DMs."""
 
     def __init__(self, user: discord.abc.User, session: dict, options: list[str]):
-        super().__init__(timeout=1800)
+        super().__init__(timeout=None)
         self.user = user
         self.session = session
         self.index = session["index"]
@@ -264,33 +307,18 @@ class ChoiceView(discord.ui.View):
             return
         answer = interaction.data["values"][0]
         session["answers"].append(answer)
-        session["updated"] = dt.datetime.now(dt.timezone.utc)
         await interaction.response.edit_message(
             content=f"{interaction.message.content or ''}\n\n**Your answer:** {answer}",
             view=None,
         )
         await _advance(self.user, session)
 
-    async def on_timeout(self) -> None:
-        session = _sessions.get(self.user.id)
-        # Only the view for the question still being asked may time the session out.
-        if (
-            session is self.session
-            and session.get("index") == self.index
-            and session.get("state") == "choice"
-        ):
-            _sessions.pop(self.user.id, None)
-            try:
-                await self.user.send("This application timed out. Press Apply to start again.")
-            except discord.HTTPException:
-                pass
-
 
 class ApplicationConfirmView(discord.ui.View):
     """Final Confirm / Cancel prompt in DMs."""
 
     def __init__(self, user: discord.abc.User, session: dict):
-        super().__init__(timeout=1800)
+        super().__init__(timeout=None)
         self.user = user
         self.session = session
 
@@ -320,7 +348,7 @@ class ApplicationConfirmView(discord.ui.View):
         ) if app else None
         channel = guild.get_channel(channel_id) if guild and channel_id else None
         if app is None or guild is None or channel is None:
-            _sessions.pop(self.user.id, None)
+            _drop_session(self.user.id)
             await interaction.response.edit_message(
                 content="This application can't be submitted right now — contact the staff directly.",
                 view=None,
@@ -361,7 +389,7 @@ class ApplicationConfirmView(discord.ui.View):
                 ),
             )
         except discord.HTTPException:
-            _sessions.pop(self.user.id, None)
+            _drop_session(self.user.id)
             await interaction.message.edit(
                 content="I couldn't submit your application — please contact the staff directly.",
                 view=None,
@@ -384,7 +412,7 @@ class ApplicationConfirmView(discord.ui.View):
                 await message.delete()
             except discord.HTTPException:
                 pass
-            _sessions.pop(self.user.id, None)
+            _drop_session(self.user.id)
             await interaction.message.edit(
                 content="I couldn't submit your application — please contact the staff directly.",
                 view=None,
@@ -400,7 +428,7 @@ class ApplicationConfirmView(discord.ui.View):
         submission["thread_message_id"] = thread_message.id
         config["application_submissions"][str(thread.id)] = submission
         save()
-        _sessions.pop(self.user.id, None)
+        _drop_session(self.user.id)
         for sent in (message, thread_message):
             for emoji in ("✅", "❌"):
                 try:
@@ -419,17 +447,8 @@ class ApplicationConfirmView(discord.ui.View):
                 "This application is no longer active.", ephemeral=True
             )
             return
-        _sessions.pop(self.user.id, None)
+        _drop_session(self.user.id)
         await interaction.response.edit_message(content="Application cancelled.", view=None)
-
-    async def on_timeout(self) -> None:
-        session = _sessions.get(self.user.id)
-        if session is self.session:
-            _sessions.pop(self.user.id, None)
-            try:
-                await self.user.send("This application timed out. Press Apply to start again.")
-            except discord.HTTPException:
-                pass
 
 
 # --------------------------------------------------------------------------- apply panel
@@ -482,7 +501,7 @@ class ApplicationApplyView(discord.ui.View):
                     ephemeral=True,
                 )
                 return
-            _sessions.pop(member.id, None)
+            _drop_session(member.id)
         # Reserve before deferring so a double click can't start two sessions.
         session = {
             "app_id": self.app_id,
@@ -495,11 +514,12 @@ class ApplicationApplyView(discord.ui.View):
             "updated": now,
         }
         _sessions[member.id] = session
+        _restart_timer(member, session)
         await interaction.response.defer(ephemeral=True)
         try:
             await _send_question(member, session)
         except discord.HTTPException:
-            _sessions.pop(member.id, None)
+            _drop_session(member.id)
             await interaction.followup.send(
                 "I couldn't DM you — open your DMs to server members and try again.",
                 ephemeral=True,
