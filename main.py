@@ -539,7 +539,7 @@ async def done(interaction: discord.Interaction, weapon: str) -> None:
 
 
 @bot.tree.command(
-    name="watermark", description="Preview an image with the roll-data disclaimer"
+    name="watermark", description="Preview an image with the server invite watermark"
 )
 @app_commands.describe(image="Image to add the disclaimer to")
 async def watermark(interaction: discord.Interaction, image: discord.Attachment) -> None:

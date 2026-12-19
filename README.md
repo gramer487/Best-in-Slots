@@ -156,9 +156,7 @@ when their points change.
 
 ## Watermark
 
-`/watermark` takes an image and returns a preview with "This roll data relates to a
-specific build and may not be the best for your build" in gold with a black outline on a
-white square that hugs the bottom-right corner, plus a large gray diagonal
+`/watermark` takes an image and returns it with a large gray diagonal
 "discord.gg/bestinslots" watermark at 30% opacity, rotated to run corner to corner and
 sized as large as the image allows. The layout scales with the image's dimensions.
 
