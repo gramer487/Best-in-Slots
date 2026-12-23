@@ -425,11 +425,13 @@ async def _get_reviewers(thread) -> tuple[int, ...]:
     return ids
 
 
-async def build_forum_list_embed(guild: discord.Guild) -> discord.Embed:
-    """Embed listing every generated Warframe forum alphabetically.
+async def build_forum_list_embeds(guild: discord.Guild) -> list[discord.Embed]:
+    """Embeds listing every generated Warframe forum, grouped by category.
 
-    Forums are marked Empty when they have no threads besides the navigation
-    thread. Non-empty forums show how many threads are tagged Warframe.
+    Each category gets its own embed, mirroring the source/replica split. Forums
+    are sorted alphabetically within their category and marked Empty when they
+    have no threads besides the navigation thread. Non-empty forums show how
+    many threads are tagged Warframe.
     """
     entries = []
     for key, record in config["warframe_forums"].items():
@@ -481,18 +483,44 @@ async def build_forum_list_embed(guild: discord.Guild) -> discord.Embed:
             threads.values(), record if isinstance(record, dict) else {}
         )
 
-    lines = []
-    for _, forum in entries:
-        line = f"► **<#{forum.id}>**"
-        total, builds = _forum_stats.get(forum.id, (0, 0))
-        if total <= 0:
-            line += " Empty"
-        else:
-            line += f" {builds} build{'s' if builds != 1 else ''}"
-        lines.append(line)
-    return discord.Embed(
-        title=NAVIGATION_LIST_TITLE, description="\n".join(lines) or None
-    )
+    grouped: dict[int | None, list] = {}
+    category_by_id: dict[int | None, object] = {}
+    for name, forum in entries:
+        category_id = getattr(forum, "category_id", None)
+        if category_id not in category_by_id:
+            category_by_id[category_id] = (
+                guild.get_channel(category_id) if category_id is not None else None
+            )
+        grouped.setdefault(category_id, []).append((name, forum))
+
+    def category_order(category_id: int | None):
+        category = category_by_id.get(category_id)
+        position = getattr(category, "position", None)
+        if position is None:
+            position = 10**9
+        name = getattr(category, "name", "")
+        return (position, str(name).casefold(), category_id or 0)
+
+    embeds = []
+    for category_id in sorted(grouped, key=category_order):
+        group = sorted(grouped[category_id], key=lambda item: item[0].casefold())
+        lines = []
+        for _, forum in group:
+            line = f"► **<#{forum.id}>**"
+            total, builds = _forum_stats.get(forum.id, (0, 0))
+            if total <= 0:
+                line += " Empty"
+            else:
+                line += f" {builds} build{'s' if builds != 1 else ''}"
+            lines.append(line)
+        embeds.append(
+            discord.Embed(
+                title=NAVIGATION_LIST_TITLE, description="\n".join(lines) or None
+            )
+        )
+    return embeds or [
+        discord.Embed(title=NAVIGATION_LIST_TITLE, description=None)
+    ]
 
 
 def _get_guild(bot) -> discord.Guild | None:
@@ -990,12 +1018,12 @@ async def update_navigation_post(bot) -> None:
     channel = guild.get_channel(channel_id)
     if channel is None:
         return
-    embed = await build_forum_list_embed(guild)
+    embeds = await build_forum_list_embeds(guild)
     message_id = config.get("warframe_navigation_message_id")
     if message_id:
         try:
             await channel.get_partial_message(message_id).edit(
-                embed=embed, allowed_mentions=discord.AllowedMentions.none()
+                embeds=embeds, allowed_mentions=discord.AllowedMentions.none()
             )
             return
         except discord.NotFound:
@@ -1006,7 +1034,7 @@ async def update_navigation_post(bot) -> None:
             return
     try:
         message = await channel.send(
-            embed=embed, allowed_mentions=discord.AllowedMentions.none()
+            embeds=embeds, allowed_mentions=discord.AllowedMentions.none()
         )
     except discord.HTTPException as e:
         print(f"Warframe navigation post failed: {e}")
