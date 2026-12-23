@@ -174,6 +174,7 @@ async def ensure_mail_channel(
         "mail_id": mail_id,
     }
     save()
+    await _ensure_log_thread(channel)
     return channel, True
 
 
@@ -289,6 +290,15 @@ async def handle_member_remove(member: discord.Member) -> None:
             pass
 
 
+def _make_files(
+    downloaded: list[tuple[str, bytes, bool]],
+) -> list[discord.File]:
+    return [
+        discord.File(io.BytesIO(data), filename=filename, spoiler=spoiler)
+        for filename, data, spoiler in downloaded
+    ]
+
+
 async def _relay_user_message(
     channel: discord.TextChannel,
     member: discord.Member,
@@ -298,19 +308,21 @@ async def _relay_user_message(
     """Copy the user's DM (text and attachments) into their mail channel."""
     await cancel_scheduled_close(channel)
     text = message.content.strip()
-    files: list[discord.File] = []
+    downloaded: list[tuple[str, bytes, bool]] = []
     fallback: list[str] = []
     for attachment in message.attachments:
         if attachment.size > guild.filesize_limit:
             fallback.append(attachment.url)
             continue
         try:
-            files.append(await attachment.to_file())
+            data = await attachment.read()
         except discord.HTTPException:
             fallback.append(attachment.url)
+            continue
+        downloaded.append((attachment.filename, data, attachment.is_spoiler()))
     if fallback:
         text = "\n".join([text or "[attachment]", *fallback])
-    elif not text and not files:
+    elif not text and not downloaded:
         text = "[no text]"
     # Ping moderators who opted into alerts on this mail (restricted so nothing else pings).
     alert_ids = config["mail_alerts"].get(str(channel.id), [])
@@ -318,10 +330,11 @@ async def _relay_user_message(
     mentions = discord.AllowedMentions(
         users=[discord.Object(id=uid) for uid in alert_ids]
     )
+    embed = _user_embed(member, text)
     try:
         await channel.send(
-            embed=_user_embed(member, text),
-            files=files,
+            embed=embed,
+            files=_make_files(downloaded),
             content=ping,
             allowed_mentions=mentions,
         )
@@ -333,6 +346,7 @@ async def _relay_user_message(
             content=ping,
             allowed_mentions=mentions,
         )
+    await _log_mail_message(channel, embed, downloaded)
 
 
 class MailSelectButton(discord.ui.Button):
@@ -594,6 +608,15 @@ async def _edit_last_reply(message: discord.Message, user_id: str, text: str) ->
                 edited_dm = True
             except discord.HTTPException:
                 pass
+    log_message_id = last.get("log_message_id")
+    if log_message_id:
+        log_thread = await _get_log_thread(message.channel)
+        if log_thread is not None:
+            try:
+                log_message = await log_thread.fetch_message(log_message_id)
+                await log_message.edit(embed=embed)
+            except discord.HTTPException:
+                pass
     if not edited_channel and not edited_dm:
         await message.channel.send("Couldn't edit the last reply — it may have been deleted.")
     elif dm_message_id and not edited_dm:
@@ -676,10 +699,12 @@ async def handle_staff(message: discord.Message) -> None:
         except discord.HTTPException:
             pass
     record_message = await message.channel.send(embed=embed)
+    log_message = await _log_mail_message(message.channel, embed)
     config["mail_last_reply"][str(message.channel.id)] = {
         "moderator": message.author.name,
         "dm_message_id": dm_message.id if dm_message is not None else None,
         "channel_message_id": record_message.id,
+        "log_message_id": log_message.id if log_message is not None else None,
     }
     save()
     if not delivered:
@@ -692,73 +717,99 @@ async def handle_staff(message: discord.Message) -> None:
         pass
 
 
-async def _build_transcript(channel: discord.TextChannel) -> list:
-    """Transcript items in order: text lines (str) and ("author", Attachment) file entries."""
-    items: list = []
-    async for msg in channel.history(limit=1000, oldest_first=True):
-        if msg.author.bot and msg.embeds:
-            embed = msg.embeds[0]
-            title = embed.title or ""
-            text = embed.description or ""
-            if title.startswith("From "):
-                author = title[5:]
-                if text:
-                    items.append(f"{author}: {text}")
-                items.extend((author, a) for a in msg.attachments)
-            elif title.startswith(REPLY_PREFIX):
-                items.append(f"{title[len(REPLY_PREFIX):]}: {text}")
-        elif not msg.author.bot:
-            content = msg.content.strip()
-            if content.startswith("&"):  # staff commands, already echoed as embeds
-                continue
-            items.append(f"{msg.author.name}: {content}")
-    return items or ["(no messages)"]
+async def _get_log_thread(channel: discord.TextChannel) -> discord.Thread | None:
+    """The live log thread for this mail, if one has been created."""
+    record = config["mail_channels"].get(str(channel.id))
+    thread_id = record.get("log_thread_id") if record else None
+    if not thread_id:
+        return None
+    guild = channel.guild
+    thread = guild.get_channel(int(thread_id))
+    if isinstance(thread, discord.Thread):
+        return thread
+    try:
+        thread = await guild.fetch_channel(int(thread_id))
+    except discord.HTTPException:
+        return None
+    return thread if isinstance(thread, discord.Thread) else None
 
 
-def _transcript_parts(items: list) -> list[tuple[str, list[discord.Attachment]]]:
-    """Group transcript items into message-sized parts: (text, attachments)."""
-    parts: list[tuple[str, list[discord.Attachment]]] = []
-    buffer = ""
-    for item in items:
-        if isinstance(item, str):
-            if len(buffer) + len(item) + 1 > 1900 and buffer:
-                parts.append((buffer, []))
-                buffer = ""
-            buffer = f"{buffer}\n{item}" if buffer else item
-        else:
-            author, attachment = item
-            if buffer:
-                parts.append((buffer, []))
-                buffer = ""
-            parts.append((f"From {author}:", [attachment]))
-    if buffer:
-        parts.append((buffer, []))
-    return parts or [("(no messages)", [])]
-
-
-async def _transcript_files(
-    attachments: list[discord.Attachment], limit: int
-) -> tuple[list[discord.File], list[str]]:
-    """Download stored attachments for re-upload; note any that can't be copied."""
-    files: list[discord.File] = []
-    notes: list[str] = []
-    for attachment in attachments:
-        if attachment.size > limit:
-            notes.append(f"{attachment.filename} is too large to copy into the transcript.")
-            continue
+async def _ensure_log_thread(channel: discord.TextChannel) -> discord.Thread | None:
+    """Create this mail's log forum thread on first use (at mail open)."""
+    record = config["mail_channels"].get(str(channel.id))
+    if record is None:
+        return None
+    thread_id = record.get("log_thread_id")
+    if thread_id:
+        guild = channel.guild
+        thread = guild.get_channel(int(thread_id))
+        if isinstance(thread, discord.Thread):
+            return thread
         try:
-            data = await attachment.read()
+            thread = await guild.fetch_channel(int(thread_id))
+        except discord.NotFound:
+            record.pop("log_thread_id", None)
+            record.pop("log_title", None)
+            save()
         except discord.HTTPException:
-            notes.append(f"Couldn't copy {attachment.filename} into the transcript.")
-            continue
-        files.append(
-            discord.File(
-                io.BytesIO(data),
-                filename=attachment.filename,
-                spoiler=attachment.is_spoiler(),
-            )
+            return None
+        else:
+            if isinstance(thread, discord.Thread):
+                return thread
+            record.pop("log_thread_id", None)
+            record.pop("log_title", None)
+            save()
+    forum_id = config["mail_log_channel_id"]
+    forum = channel.guild.get_channel(forum_id) if forum_id else None
+    if not isinstance(forum, discord.ForumChannel):
+        return None
+    mail = config["mails"].get(record.get("mail_id")) or {}
+    mail_name = mail.get("name", "Mail")
+    user_id = record.get("user_id")
+    member = (
+        channel.guild.get_member(int(user_id)) if user_id is not None else None
+    )
+    user_name = member.name if member is not None else channel.name
+    title = _transcript_title(mail_name, user_name)
+    try:
+        created = await forum.create_thread(
+            name=title,
+            content=f"Mail opened — {mail_name} with {user_name} ({user_id})",
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-    return files, notes
+    except discord.HTTPException as e:
+        print(f"Couldn't create mail log thread: {e}")
+        return None
+    record["log_thread_id"] = created.thread.id
+    record["log_title"] = title
+    save()
+    return created.thread
+
+
+async def _log_mail_message(
+    channel: discord.TextChannel,
+    embed: discord.Embed,
+    downloaded: list[tuple[str, bytes, bool]] | None = None,
+) -> discord.Message | None:
+    """Append one user or moderator reply to the mail's live log thread."""
+    thread = await _ensure_log_thread(channel)
+    if thread is None:
+        return None
+    if thread.archived:
+        try:
+            await thread.edit(archived=False)
+        except discord.HTTPException as e:
+            print(f"Couldn't unarchive mail log thread: {e}")
+            return None
+    try:
+        return await thread.send(
+            embed=embed,
+            files=_make_files(downloaded or []),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.HTTPException as e:
+        print(f"Mail log failed: {e}")
+        return None
 
 
 async def _close_modmail(channel: discord.TextChannel, user_id: str) -> None:
@@ -779,47 +830,13 @@ async def _close_modmail(channel: discord.TextChannel, user_id: str) -> None:
             member = await guild.fetch_member(int(user_id))
         except discord.HTTPException:
             member = None
-    user_name = member.name if member is not None else channel.name
-    items = await _build_transcript(channel)
-
-    forum = (
-        guild.get_channel(config["mail_log_channel_id"])
-        if config["mail_log_channel_id"]
-        else None
-    )
-    if isinstance(forum, discord.ForumChannel):
-        parts = _transcript_parts(items)
-        title = _transcript_title(mail_name, user_name)
-        try:
-            content, attachments = parts[0]
-            files, notes = await _transcript_files(attachments, guild.filesize_limit)
-            if notes:
-                content = "\n".join([content, *notes])
-            thread = await forum.create_thread(
-                name=title,
-                content=content,
-                files=files,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            # Link this transcript from the user's next mail info card.
-            config["mail_history"].setdefault(str(user_id), []).append(
-                {"thread": thread.thread.id, "title": title}
-            )
-            save()
-            for content, attachments in parts[1:]:
-                files, notes = await _transcript_files(attachments, guild.filesize_limit)
-                if notes:
-                    content = "\n".join([content, *notes])
-                await thread.thread.send(
-                    content=content,
-                    files=files,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-        except discord.HTTPException as e:
-            # Keep the channel so the conversation isn't lost when logging fails.
-            await channel.send(f"Couldn't save the transcript to the log forum: {e}")
-            return
-
+    if record is not None and record.get("log_thread_id"):
+        # Link the live log thread from the user's next mail info card.
+        user_name = member.name if member is not None else channel.name
+        title = record.get("log_title") or _transcript_title(mail_name, user_name)
+        config["mail_history"].setdefault(str(user_id), []).append(
+            {"thread": record["log_thread_id"], "title": title}
+        )
     config["mail_channels"].pop(str(channel.id), None)
     save()
     if member is not None:

@@ -587,11 +587,53 @@ async def handle_voice_state(
         await _cleanup(before.channel, member)
 
 
+class LogChannelIdModal(discord.ui.Modal, title="Set log channel by ID"):
+    channel_id = discord.ui.TextInput(
+        label="Channel ID",
+        placeholder="e.g. 123456789012345678",
+        max_length=25,
+    )
+
+    def __init__(self, setup: VoiceSetupView):
+        super().__init__()
+        self.setup = setup
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw = self.channel_id.value.strip()
+        try:
+            channel_id = int(raw)
+        except ValueError:
+            await interaction.response.send_message(
+                "That doesn't look like a channel ID.", ephemeral=True
+            )
+            return
+        guild = interaction.guild
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await guild.fetch_channel(channel_id)
+            except discord.HTTPException:
+                await interaction.response.send_message(
+                    "I can't find a channel with that ID.", ephemeral=True
+                )
+                return
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "That channel isn't a text channel.", ephemeral=True
+            )
+            return
+        self.setup.log_override = channel
+        self.setup.log_select.default_values = []
+        self.setup.log_select.placeholder = f"Log channel set by ID: {channel.name}"[:150]
+        await interaction.response.edit_message(view=self.setup)
+
+
 class VoiceSetupView(AdminOnlyView):
     """Setup page: the hub voice channel, an optional log and the blacklist-immune role."""
 
     def __init__(self, guild: discord.Guild):
         super().__init__(timeout=300)
+        self.log_override: discord.TextChannel | None = None
         hub_default = (
             [guild.get_channel(config["vc_hub_channel_id"])]
             if config["vc_hub_channel_id"] and guild.get_channel(config["vc_hub_channel_id"])
@@ -630,13 +672,23 @@ class VoiceSetupView(AdminOnlyView):
             row=2,
             default_values=mod_default,
         )
+        self.hub_select.callback = self._ack
+        self.mod_select.callback = self._ack
+        self.log_select.callback = self._on_log_select
         for select in (self.hub_select, self.log_select, self.mod_select):
-            select.callback = self._ack
             self.add_item(select)
 
     async def _ack(self, interaction: discord.Interaction) -> None:
         # Selects are only read when "Save" is pressed — just acknowledge the pick.
         await interaction.response.defer()
+
+    async def _on_log_select(self, interaction: discord.Interaction) -> None:
+        self.log_override = None
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Set log channel by ID", style=discord.ButtonStyle.blurple, row=4)
+    async def log_by_id(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(LogChannelIdModal(self))
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.grey, row=3)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -674,8 +726,11 @@ class VoiceSetupView(AdminOnlyView):
                 "That role doesn't exist anymore.", ephemeral=True
             )
             return
-        logs = self.log_select.values or self.log_select.default_values
-        log_channel = guild.get_channel(logs[0].id) if logs else None
+        if self.log_override is not None:
+            log_channel = self.log_override
+        else:
+            logs = self.log_select.values or self.log_select.default_values
+            log_channel = guild.get_channel(logs[0].id) if logs else None
         old_role_id = config["vc_mod_role_id"]
         config["vc_hub_channel_id"] = hub.id
         config["vc_log_channel_id"] = log_channel.id if log_channel else None

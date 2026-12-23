@@ -25,11 +25,13 @@ _DEFAULTS = {
     "suggestion_done_role_id": None,  # role allowed to use /done (admins can too)
     "suggestion_role_weights": {},  # str(role_id) -> vote weight (highest role applies)
     "mail_panel_channel_id": None,  # channel that shows one contact panel per mail
-    "mail_log_channel_id": None,  # forum channel that receives closed-mail transcripts
+    "mail_log_channel_id": None,  # forum channel that receives live mail logs
     # str(mail_id) -> {"name", "description", "ping_role_ids", "access_role_ids",
     #                  "category_id", "panel_message_id"}
     "mails": {},
-    "mail_channels": {},  # str(channel_id) -> {"user_id": int, "mail_id": str}
+    # str(channel_id) -> {"user_id": int, "mail_id": str,
+    #                     "log_thread_id": int, "log_title": str}
+    "mail_channels": {},
     "mail_closes": {},  # str(channel_id) -> {"user_id", "close_at": iso, "warned": bool}
     "mail_alerts": {},  # str(mail_channel_id) -> [moderator ids pinged on user replies]
     "mail_history": {},  # str(user_id) -> [{"thread": forum thread id, "title": ...}]
