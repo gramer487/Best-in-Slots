@@ -210,12 +210,10 @@ def build_navigation_embed(
         flavour = starter_texts.get(getattr(parent, "id", None))
         build_lines.append(_format_build_line(parent, flavour))
         for child in children_by_parent.get(id(parent), []):
-            child_flavour = starter_texts.get(getattr(child, "id", None))
-            build_lines.append(_format_build_line(child, child_flavour, "  "))
+            build_lines.append(_format_build_line(child, None, "  "))
     # Orphans are not expected, but keeping them visible is safer than dropping them.
     for child in unmatched_children:
-        child_flavour = starter_texts.get(getattr(child, "id", None))
-        build_lines.append(_format_build_line(child, child_flavour))
+        build_lines.append(_format_build_line(child, None))
 
     counts: dict[int, int] = {}
     for thread in build_threads:
@@ -800,12 +798,10 @@ async def _refresh_forum(
     starter_texts = {}
     reviewer_ids = {}
     for thread in build_threads:
-        tags = _thread_tags(thread)
-        if not tags & {"warframe", "weapon", "companion"}:
+        if "warframe" not in _thread_tags(thread):
             continue
         starter_texts[thread.id] = await _get_starter_text(thread)
-        if "warframe" in tags:
-            reviewer_ids[thread.id] = await _get_reviewers(thread)
+        reviewer_ids[thread.id] = await _get_reviewers(thread)
 
     embed = build_navigation_embed(
         warframe_name,
@@ -1369,22 +1365,28 @@ def handle_message(bot, message) -> None:
         return
     _remember_thread(channel, parent_id=parent_id)
     owner_id = getattr(channel, "owner_id", None)
+    tags = _thread_tags(channel)
+    if not tags:
+        tags = _thread_tags_cache.get(thread_id, set())
+    is_warframe = "warframe" in tags
     if message_id == thread_id:
-        _starter_cache[thread_id] = _flavour_text(getattr(message, "content", None))
-        _reviewer_cache[thread_id] = (
-            message_id,
-            _extract_reviewers(message, owner_id),
-        )
-        schedule_refresh(bot, parent_id)
+        if is_warframe:
+            _starter_cache[thread_id] = _flavour_text(
+                getattr(message, "content", None)
+            )
+            _reviewer_cache[thread_id] = (
+                message_id,
+                _extract_reviewers(message, owner_id),
+            )
+            schedule_refresh(bot, parent_id)
+        else:
+            _starter_cache.pop(thread_id, None)
         return
     _reviewer_cache[thread_id] = (
         message_id,
         _extract_reviewers(message, owner_id),
     )
-    tags = _thread_tags(channel)
-    if not tags:
-        tags = _thread_tags_cache.get(thread_id, set())
-    if "warframe" in tags:
+    if is_warframe:
         schedule_refresh(bot, parent_id)
 
 
@@ -1401,7 +1403,14 @@ def handle_message_edit(bot, before, after) -> None:
         return
     _remember_thread(channel, parent_id=parent_id)
     owner_id = getattr(channel, "owner_id", None)
+    tags = _thread_tags(channel)
+    if not tags:
+        tags = _thread_tags_cache.get(thread_id, set())
+    is_warframe = "warframe" in tags
     if message_id == thread_id:
+        if not is_warframe:
+            _starter_cache.pop(thread_id, None)
+            return
         text = _flavour_text(getattr(after, "content", None))
         if _starter_cache.get(thread_id, _UNSET) != text:
             _starter_cache[thread_id] = text
@@ -1411,10 +1420,7 @@ def handle_message_edit(bot, before, after) -> None:
         ids = _extract_reviewers(after, owner_id)
         if ids != cached[1]:
             _reviewer_cache[thread_id] = (message_id, ids)
-            tags = _thread_tags(channel)
-            if not tags:
-                tags = _thread_tags_cache.get(thread_id, set())
-            if "warframe" in tags:
+            if is_warframe:
                 schedule_refresh(bot, parent_id)
 
 
@@ -1426,15 +1432,17 @@ def handle_raw_message_delete(bot, payload) -> None:
     parent_id = _thread_parents.get(thread_id)
     if parent_id is None or str(parent_id) not in config["warframe_forums"]:
         return
+    tags = _thread_tags_cache.get(thread_id)
+    affects_navigation = tags is None or "warframe" in tags
     needs_refresh = False
     if message_id == thread_id:
         _starter_cache.pop(thread_id, None)
-        needs_refresh = True
+        if affects_navigation:
+            needs_refresh = True
     cached = _reviewer_cache.get(thread_id)
     if cached is not None and cached[0] == message_id:
         _reviewer_cache.pop(thread_id, None)
-        tags = _thread_tags_cache.get(thread_id)
-        if tags is None or "warframe" in tags:
+        if affects_navigation:
             needs_refresh = True
     if needs_refresh:
         schedule_refresh(bot, parent_id)
@@ -1458,7 +1466,7 @@ async def handle_raw_message_edit(bot, payload) -> None:
     ):
         return
     tags = _thread_tags_cache.get(thread_id)
-    if message_id != thread_id and tags is not None and "warframe" not in tags:
+    if tags is not None and "warframe" not in tags:
         return
     thread = _forum_threads.get(parent_id, {}).get(thread_id)
     if thread is None:
