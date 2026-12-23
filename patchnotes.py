@@ -8,6 +8,7 @@ import datetime as dt
 import aiohttp
 import discord
 
+import warframe_forums
 from config import config, save
 from permissions import AdminOnlyView
 from suggestions import sync_weapons
@@ -122,6 +123,7 @@ async def check(bot: discord.Client) -> None:
             config["patchnotes_seen"] = [note["link"] for note in notes]
             save()
             await sync_weapons()
+            warframe_forums.schedule_sync(bot)
             return
         seen_set = set(seen)
         unseen = [note for note in notes if note["link"] not in seen_set]
@@ -135,6 +137,7 @@ async def check(bot: discord.Client) -> None:
             save()
         if unseen:
             await sync_weapons()
+            warframe_forums.schedule_sync(bot)
 
 
 def check_soon(bot: discord.Client) -> None:

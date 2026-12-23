@@ -336,6 +336,8 @@ async def sync_weapons() -> list[str]:
 
 SUGGESTIONS_DB_PATH = Path(__file__).with_name("suggestions.db")
 MIN_BOARD_UPDATE = 5.0
+BOARD_SIZE = 10
+PAGE_SIZE = 10
 
 _board_task: asyncio.Task | None = None
 _board_dirty = False
@@ -458,9 +460,12 @@ def _ranked_weapons(guild: discord.Guild | None) -> list[str]:
     )
 
 
-def build_board_embed(guild: discord.Guild | None) -> discord.Embed:
+def build_board_embed(
+    guild: discord.Guild | None, ranked: list[str] | None = None
+) -> discord.Embed:
     """Leaderboard embed: top 10 weapon titles plus a count of the rest."""
-    ranked = _ranked_weapons(guild)
+    if ranked is None:
+        ranked = _ranked_weapons(guild)
     embed = discord.Embed(
         title="Weapon Suggestion Leaderboard", color=discord.Color.blurple()
     )
@@ -468,14 +473,104 @@ def build_board_embed(guild: discord.Guild | None) -> discord.Embed:
         embed.description = "No weapon suggestions yet — use `/suggestion` to vote."
         return embed
     lines = []
-    for index, key in enumerate(ranked[:10], start=1):
+    for index, key in enumerate(ranked[:BOARD_SIZE], start=1):
         display = WEAPONS.get(key, {}).get("display", key)
         lines.append(f"{index}. {display}")
-    more = len(ranked) - 10
+    more = len(ranked) - BOARD_SIZE
     if more > 0:
         lines.append(f"…and {more} more weapon{'s' if more != 1 else ''}")
     embed.description = "\n".join(lines)
     return embed
+
+
+def _rest_page_embed(weapons: list[str], page: int) -> discord.Embed:
+    """One page of the weapons ranked below the top 10, numbered from 11."""
+    total_pages = (len(weapons) + PAGE_SIZE - 1) // PAGE_SIZE
+    start = page * PAGE_SIZE
+    lines = [
+        f"{BOARD_SIZE + start + offset}. {WEAPONS.get(key, {}).get('display', key)}"
+        for offset, key in enumerate(weapons[start:start + PAGE_SIZE], start=1)
+    ]
+    embed = discord.Embed(
+        title="More suggested weapons",
+        description="\n".join(lines),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text=f"Page {page + 1}/{total_pages}")
+    return embed
+
+
+class SuggestionRestPagesView(discord.ui.View):
+    """Ephemeral Previous/Next pager for weapons ranked below the top 10."""
+
+    def __init__(self, weapons: list[str], page: int = 0):
+        super().__init__(timeout=180)
+        self.weapons = weapons
+        self.page = page
+        self.total_pages = (len(weapons) + PAGE_SIZE - 1) // PAGE_SIZE
+        if self.total_pages <= 1:
+            return
+        self.prev_button = discord.ui.Button(
+            label="← Previous", style=discord.ButtonStyle.grey
+        )
+        self.prev_button.callback = self._previous
+        self.add_item(self.prev_button)
+        self.next_button = discord.ui.Button(
+            label="Next →", style=discord.ButtonStyle.grey
+        )
+        self.next_button.callback = self._next
+        self.add_item(self.next_button)
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        self.prev_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= self.total_pages - 1
+
+    async def _previous(self, interaction: discord.Interaction) -> None:
+        self.page -= 1
+        self._update_buttons()
+        await interaction.response.edit_message(
+            embed=_rest_page_embed(self.weapons, self.page), view=self
+        )
+
+    async def _next(self, interaction: discord.Interaction) -> None:
+        self.page += 1
+        self._update_buttons()
+        await interaction.response.edit_message(
+            embed=_rest_page_embed(self.weapons, self.page), view=self
+        )
+
+
+class SuggestionBoardView(discord.ui.View):
+    """Persistent button under the leaderboard that opens the rest of the weapons."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Show remaining weapons",
+        style=discord.ButtonStyle.secondary,
+        custom_id="suggestions_show_rest",
+    )
+    async def show_rest(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        weapons = _ranked_weapons(interaction.guild)[BOARD_SIZE:]
+        if not weapons:
+            await interaction.response.send_message(
+                "There are no more weapons to show.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            embed=_rest_page_embed(weapons, 0),
+            view=SuggestionRestPagesView(weapons, 0),
+            ephemeral=True,
+        )
+
+
+def register(bot: discord.Client) -> None:
+    """Re-attach the leaderboard button after every restart."""
+    bot.add_view(SuggestionBoardView())
 
 
 async def _refresh_board(bot: discord.Client) -> None:
@@ -483,11 +578,14 @@ async def _refresh_board(bot: discord.Client) -> None:
     channel = bot.get_channel(channel_id) if channel_id else None
     if channel is None:
         return
-    embed = build_board_embed(getattr(channel, "guild", None))
+    guild = getattr(channel, "guild", None)
+    ranked = _ranked_weapons(guild)
+    embed = build_board_embed(guild, ranked)
+    view = SuggestionBoardView() if len(ranked) > BOARD_SIZE else None
     message_id = config["suggestion_board_message_id"]
     if message_id:
         try:
-            await channel.get_partial_message(message_id).edit(embed=embed)
+            await channel.get_partial_message(message_id).edit(embed=embed, view=view)
             return
         except discord.NotFound:
             config["suggestion_board_message_id"] = None
@@ -496,7 +594,7 @@ async def _refresh_board(bot: discord.Client) -> None:
             print(f"Suggestion leaderboard edit failed: {e}")
             return
     try:
-        message = await channel.send(embed=embed)
+        message = await channel.send(embed=embed, view=view)
     except discord.HTTPException as e:
         print(f"Suggestion leaderboard post failed: {e}")
         return

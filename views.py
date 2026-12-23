@@ -17,6 +17,7 @@ from patchnotes import PatchNotesSetupView
 from permissions import AdminOnlyView
 from suggestions import SuggestionSetupView
 from voicehub import VoiceSetupView
+from warframe_forums import WarframeForumsSetupView
 from worldstate import fetch_worldstate
 
 PANEL_INTRO = "Pick a role to ping, how many players you need and for how long — then hit **Post LFG**.\n\n"
@@ -812,6 +813,11 @@ class SetupMenuView(AdminOnlyView):
             content="**Patch notes setup** — where Warframe patch notes are posted and which role is pinged.",
             view=PatchNotesSetupView(interaction.guild),
         )
+
+    @discord.ui.button(label="Warframe forums", style=discord.ButtonStyle.blurple, emoji="🌌", row=1)
+    async def warframe_forums(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        view = WarframeForumsSetupView(interaction.guild)
+        await interaction.response.edit_message(content=view.content(), view=view)
 
 
 class CommandLogSetupView(AdminOnlyView):

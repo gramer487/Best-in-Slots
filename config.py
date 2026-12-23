@@ -53,6 +53,21 @@ _DEFAULTS = {
     "patchnote_channel_id": None,  # channel that receives Warframe patch notes
     "patchnote_ping_role_id": None,  # optional role pinged for each new patch note
     "patchnotes_seen": [],  # patch-note page links already posted
+    "warframe_source_category_id": None,  # category holding the first half of the forums
+    # categories created by the bot for the rest of the forums (replica/overflow)
+    "warframe_replica_category_ids": [],
+    # str(forum_id) -> {"name": warframe name, "navigation_thread_id": int | None}
+    "warframe_forums": {},
+    "warframe_initial_setup_done": False,  # new Warframes go to the replica categories
+    "warframe_navigation_channel_id": None,  # channel with the list of all Warframe forums
+    "warframe_navigation_message_id": None,
+    "warframe_sync_status": {
+        "running": False,
+        "total": 0,
+        "done": 0,
+        "current": "",
+        "error": None,
+    },
     "giveaways": {},  # str(giveaway_id) -> giveaway record, entries and winners
     "giveaway_role_tiers": [  # three roles auto-assigned by giveaway host points
         {"role_id": None, "points": None},

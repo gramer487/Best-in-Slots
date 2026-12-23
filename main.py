@@ -20,6 +20,7 @@ import permissions
 import suggestions
 import tags
 import voicehub
+import warframe_forums
 from config import config, save
 from modmail import MailCloseView, MailPanelView, mail_autocomplete
 from suggestions import weapon_autocomplete
@@ -187,11 +188,13 @@ async def on_ready():
     bot.add_view(voicehub.VoiceControlView())
     applications.register_views(bot)
     giveaways.register(bot)
+    suggestions.register(bot)
     try:
         await applications.refresh_panels(bot)
     except Exception as e:
         print(f"Application panel refresh failed: {e}")
     suggestions.schedule_board_refresh(bot)
+    warframe_forums.schedule_sync(bot, refresh_all=True)
     presence = config["presence"]
     await bot.change_presence(
         activity=discord.Activity(
@@ -456,6 +459,30 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         and suggestions.member_has_votes(after.id)
     ):
         suggestions.schedule_board_refresh(bot)
+
+
+@bot.event
+async def on_thread_create(thread: discord.Thread):
+    """Refresh a Warframe forum's navigation embed when a build thread appears."""
+    warframe_forums.handle_thread_event(bot, thread, created=True)
+
+
+@bot.event
+async def on_thread_update(before: discord.Thread, after: discord.Thread):
+    """Refresh navigation embeds when build tags, names or archive state change."""
+    warframe_forums.handle_thread_update(bot, before, after)
+
+
+@bot.event
+async def on_thread_delete(thread: discord.Thread):
+    """Refresh a Warframe forum's navigation embed when a build thread is deleted."""
+    warframe_forums.handle_thread_event(bot, thread, deleted=True)
+
+
+@bot.event
+async def on_guild_channel_update(before, after):
+    """Keep generated Warframe forums synced to the source category's permissions."""
+    warframe_forums.handle_channel_update(bot, before, after)
 
 
 @bot.tree.command(name="setup", description="Open the bot setup panel")
