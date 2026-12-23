@@ -21,6 +21,8 @@ MIN_SOURCE_SLOTS = 34  # the 67 base Warframes split 34/33
 NAV_SUFFIX = " Navigation + Introduction"
 NAVIGATION_LIST_TITLE = "Warframe builds"
 REFRESH_DEBOUNCE = 2.0
+SYNC_RETRY_DELAYS = (5, 15, 30, 60)
+_base_warframe_names: list[str] = []
 
 
 def decode_index(raw: bytes) -> str:
@@ -121,16 +123,21 @@ def _thread_sort_key(thread, sort_order) -> tuple[dt.datetime, int]:
     return (_as_utc(stamp), getattr(thread, "id", 0))
 
 
-def _fit_description(build_lines: list[str], builders_line: str) -> str:
+def _fit_description(
+    build_lines: list[str], builders_line: str, reviewed_line: str = ""
+) -> str:
     header = "# __Builds__ "
-    if len(builders_line) > 4095:
-        builders_line = builders_line[:4094] + "…"
+    footer = builders_line
+    if reviewed_line:
+        footer += "\n" + reviewed_line
+    if len(footer) > 4095:
+        footer = footer[:4094] + "…"
     if not build_lines:
-        return f"{header}\n\n{builders_line}"
+        return f"{header}\n\n{footer}"
     build_text = "\n".join(build_lines)
-    max_build = 4096 - len(header) - 1 - 2 - len(builders_line)
+    max_build = 4096 - len(header) - 1 - 2 - len(footer)
     if max_build <= 0:
-        return f"{header}\n\n{builders_line}"
+        return f"{header}\n\n{footer}"
     if len(build_text) > max_build:
         truncated = build_text[:max_build]
         cut = truncated.rfind("\n")
@@ -138,14 +145,28 @@ def _fit_description(build_lines: list[str], builders_line: str) -> str:
             truncated = truncated[:cut]
         build_text = truncated
     if not build_text:
-        return f"{header}\n\n{builders_line}"
-    return f"{header}\n{build_text}\n\n{builders_line}"
+        return f"{header}\n\n{footer}"
+    return f"{header}\n{build_text}\n\n{footer}"
+
+
+def _format_build_line(thread, flavour: str | None, indent: str = "") -> str:
+    line = f"{indent}- [{_escape_link_text(thread.name)}]({thread.jump_url})"
+    if flavour:
+        line += f" {flavour}"
+    return line
 
 
 def build_navigation_embed(
-    warframe_name: str, threads, *, sort_order=None
+    warframe_name: str,
+    threads,
+    *,
+    sort_order=None,
+    starter_texts: dict[int, str | None] | None = None,
+    reviewer_ids: dict[int, tuple[int, ...]] | None = None,
 ) -> discord.Embed:
     """Build the navigation embed from a forum's threads."""
+    starter_texts = starter_texts or {}
+    reviewer_ids = reviewer_ids or {}
     nav_name = nav_thread_name(warframe_name)
     included = [
         thread for thread in threads if getattr(thread, "name", None) != nav_name
@@ -186,14 +207,15 @@ def build_navigation_embed(
 
     build_lines = []
     for parent in parents:
-        build_lines.append(f"- [{_escape_link_text(parent.name)}]({parent.jump_url})")
+        flavour = starter_texts.get(getattr(parent, "id", None))
+        build_lines.append(_format_build_line(parent, flavour))
         for child in children_by_parent.get(id(parent), []):
-            build_lines.append(
-                f"  - [{_escape_link_text(child.name)}]({child.jump_url})"
-            )
+            child_flavour = starter_texts.get(getattr(child, "id", None))
+            build_lines.append(_format_build_line(child, child_flavour, "  "))
     # Orphans are not expected, but keeping them visible is safer than dropping them.
     for child in unmatched_children:
-        build_lines.append(f"- [{_escape_link_text(child.name)}]({child.jump_url})")
+        child_flavour = starter_texts.get(getattr(child, "id", None))
+        build_lines.append(_format_build_line(child, child_flavour))
 
     counts: dict[int, int] = {}
     for thread in build_threads:
@@ -205,22 +227,209 @@ def build_navigation_embed(
     if ordered_authors:
         builders_line += " " + ", ".join(f"<@{uid}>" for uid in ordered_authors)
 
+    review_counts: dict[int, int] = {}
+    for parent in parents:
+        for user_id in reviewer_ids.get(getattr(parent, "id", None), ()):
+            review_counts[user_id] = review_counts.get(user_id, 0) + 1
+    ordered_reviewers = sorted(
+        review_counts, key=lambda uid: (-review_counts[uid], uid)
+    )
+    reviewed_line = "## __Reviewed by__:"
+    if ordered_reviewers:
+        reviewed_line += " " + ", ".join(f"<@{uid}>" for uid in ordered_reviewers)
+
     embed = discord.Embed(
         title="Build Navigation",
-        description=_fit_description(build_lines, builders_line),
+        description=_fit_description(build_lines, builders_line, reviewed_line),
     )
     embed.set_author(name=warframe_name)
     return embed
 
 
-_forum_empty: dict[int, bool] = {}
+_UNSET = object()
+_forum_threads: dict[int, dict[int, discord.Thread]] = {}
+_forum_stats: dict[int, tuple[int, int]] = {}
+_thread_parents: dict[int, int] = {}
+_thread_tags_cache: dict[int, set[str]] = {}
+_starter_cache: dict[int, str | None] = {}
+_reviewer_cache: dict[int, tuple[int | None, tuple[int, ...]]] = {}
+
+
+def _is_nav_thread(thread, record: dict) -> bool:
+    if getattr(thread, "id", None) == record.get("navigation_thread_id"):
+        return True
+    name = record.get("name") or ""
+    return bool(name) and getattr(thread, "name", None) == nav_thread_name(name)
+
+
+def _flavour_text(content: str | None) -> str | None:
+    text = (content or "").strip()
+    if not text or len(text.splitlines()) > 2:
+        return None
+    return text
+
+
+def _extract_reviewers(message, owner_id) -> tuple[int, ...]:
+    ids = []
+    seen = set()
+    for user in getattr(message, "mentions", None) or ():
+        user_id = getattr(user, "id", None)
+        if user_id is None or user_id == owner_id or getattr(user, "bot", False):
+            continue
+        if user_id not in seen:
+            seen.add(user_id)
+            ids.append(user_id)
+    return tuple(ids)
+
+
+def _remember_thread(thread, *, parent_id=None) -> None:
+    thread_id = getattr(thread, "id", None)
+    if thread_id is None:
+        return
+    if parent_id is None:
+        parent_id = getattr(thread, "parent_id", None)
+    if parent_id is not None:
+        _thread_parents[thread_id] = parent_id
+        cached = _forum_threads.get(parent_id)
+        if cached is not None:
+            cached[thread_id] = thread
+    if hasattr(thread, "applied_tags"):
+        _thread_tags_cache[thread_id] = _thread_tags(thread)
+
+
+def _forget_thread(thread_id, *, drop_messages: bool = True) -> None:
+    if thread_id is None:
+        return
+    for cached in _forum_threads.values():
+        cached.pop(thread_id, None)
+    _thread_parents.pop(thread_id, None)
+    _thread_tags_cache.pop(thread_id, None)
+    if drop_messages:
+        _starter_cache.pop(thread_id, None)
+        _reviewer_cache.pop(thread_id, None)
+
+
+def _compute_forum_stats(threads, record: dict) -> tuple[int, int]:
+    non_nav = [thread for thread in threads if not _is_nav_thread(thread, record)]
+    builds = sum(1 for thread in non_nav if "warframe" in _thread_tags(thread))
+    return (len(non_nav), builds)
+
+
+def _update_forum_stats(
+    forum_id: int, total_delta: int = 0, build_delta: int = 0
+) -> bool:
+    if forum_id not in _forum_stats:
+        return False
+    total, builds = _forum_stats[forum_id]
+    updated = (max(0, total + total_delta), max(0, builds + build_delta))
+    if updated == (total, builds):
+        return False
+    _forum_stats[forum_id] = updated
+    return True
+
+
+async def _load_forum_threads(
+    guild: discord.Guild,
+    forum: discord.ForumChannel,
+    *,
+    preloaded_active=None,
+    force: bool = False,
+) -> dict[int, discord.Thread]:
+    if not force:
+        cached = _forum_threads.get(forum.id)
+        if cached is not None:
+            for thread in cached.values():
+                _remember_thread(thread, parent_id=forum.id)
+            return cached
+    if preloaded_active is not None:
+        active = list(preloaded_active)
+    else:
+        try:
+            all_active = await guild.active_threads()
+            active = [
+                thread
+                for thread in all_active
+                if getattr(thread, "parent_id", None) == forum.id
+            ]
+        except (AttributeError, discord.HTTPException) as e:
+            print(f"Couldn't fetch active threads for forum {forum.id}: {e}")
+            active = list(getattr(forum, "threads", None) or [])
+    threads: dict[int, discord.Thread] = {}
+    try:
+        async for thread in forum.archived_threads(limit=None):
+            threads[thread.id] = thread
+    except discord.Forbidden as e:
+        print(f"Can't read archived threads for forum {forum.id}: {e}")
+    except discord.HTTPException as e:
+        print(f"Couldn't fetch archived threads for forum {forum.id}: {e}")
+    for thread in active:
+        threads[thread.id] = thread
+    _forum_threads[forum.id] = threads
+    for thread in threads.values():
+        _remember_thread(thread, parent_id=forum.id)
+    return threads
+
+
+async def _get_starter_text(thread) -> str | None:
+    thread_id = getattr(thread, "id", None)
+    if thread_id is None:
+        return None
+    if thread_id in _starter_cache:
+        return _starter_cache[thread_id]
+    try:
+        message = await thread.fetch_message(thread_id)
+    except discord.NotFound:
+        _starter_cache[thread_id] = None
+        return None
+    except discord.HTTPException as e:
+        print(f"Couldn't fetch starter message for thread {thread_id}: {e}")
+        return None
+    text = _flavour_text(getattr(message, "content", None))
+    _starter_cache[thread_id] = text
+    return text
+
+
+async def _get_reviewers(thread) -> tuple[int, ...]:
+    thread_id = getattr(thread, "id", None)
+    if thread_id is None:
+        return ()
+    cached = _reviewer_cache.get(thread_id)
+    if cached is not None:
+        return cached[1]
+    owner_id = getattr(thread, "owner_id", None)
+    last_id = getattr(thread, "last_message_id", None)
+    message = None
+    if last_id is not None:
+        try:
+            message = await thread.fetch_message(last_id)
+        except discord.NotFound:
+            message = None
+        except discord.HTTPException as e:
+            print(f"Couldn't fetch last message for thread {thread_id}: {e}")
+            return ()
+        if message is None:
+            try:
+                async for candidate in thread.history(limit=1):
+                    message = candidate
+                    break
+            except (AttributeError, discord.HTTPException) as e:
+                print(f"Couldn't fetch last message for thread {thread_id}: {e}")
+                return ()
+    if message is None:
+        ids = ()
+        resolved_id = None
+    else:
+        ids = _extract_reviewers(message, owner_id)
+        resolved_id = getattr(message, "id", None)
+    _reviewer_cache[thread_id] = (resolved_id, ids)
+    return ids
 
 
 async def build_forum_list_embed(guild: discord.Guild) -> discord.Embed:
     """Embed listing every generated Warframe forum alphabetically.
 
-    Forums are marked Empty when their only thread is the navigation thread
-    (archived threads count as threads too).
+    Forums are marked Empty when they have no threads besides the navigation
+    thread. Non-empty forums show how many threads are tagged Warframe.
     """
     entries = []
     for key, record in config["warframe_forums"].items():
@@ -236,14 +445,17 @@ async def build_forum_list_embed(guild: discord.Guild) -> discord.Embed:
     entries.sort(key=lambda item: item[0].casefold())
 
     current_ids = {forum.id for _, forum in entries}
-    for forum_id in list(_forum_empty):
+    for forum_id in list(_forum_stats):
         if forum_id not in current_ids:
-            _forum_empty.pop(forum_id, None)
+            _forum_stats.pop(forum_id, None)
+    for forum_id in list(_forum_threads):
+        if forum_id not in current_ids:
+            _forum_threads.pop(forum_id, None)
 
-    unknown = [forum for _, forum in entries if forum.id not in _forum_empty]
-    active_by_forum: dict[int, int] = {}
+    unknown = [forum for _, forum in entries if forum.id not in _forum_stats]
+    active_by_forum: dict[int, list] = {}
     active_ok = False
-    if unknown:
+    if any(forum.id not in _forum_threads for forum in unknown):
         try:
             active_threads = await guild.active_threads()
             active_ok = True
@@ -252,26 +464,31 @@ async def build_forum_list_embed(guild: discord.Guild) -> discord.Embed:
         if active_ok:
             for thread in active_threads:
                 parent_id = getattr(thread, "parent_id", None)
-                active_by_forum[parent_id] = active_by_forum.get(parent_id, 0) + 1
+                active_by_forum.setdefault(parent_id, []).append(thread)
 
     for forum in unknown:
-        if active_ok:
-            total = active_by_forum.get(forum.id, 0)
-        else:
-            total = len(getattr(forum, "threads", None) or [])
-        if total <= 1:
-            try:
-                async for _thread in forum.archived_threads(limit=2 - total):
-                    total += 1
-            except (AttributeError, discord.HTTPException):
-                pass
-        _forum_empty[forum.id] = total <= 1
+        threads = _forum_threads.get(forum.id)
+        if threads is None:
+            if active_ok:
+                active = active_by_forum.get(forum.id, [])
+            else:
+                active = list(getattr(forum, "threads", None) or [])
+            threads = await _load_forum_threads(
+                guild, forum, preloaded_active=active
+            )
+        record = config["warframe_forums"].get(str(forum.id))
+        _forum_stats[forum.id] = _compute_forum_stats(
+            threads.values(), record if isinstance(record, dict) else {}
+        )
 
     lines = []
     for _, forum in entries:
         line = f"► **<#{forum.id}>**"
-        if _forum_empty.get(forum.id, False):
+        total, builds = _forum_stats.get(forum.id, (0, 0))
+        if total <= 0:
             line += " Empty"
+        else:
+            line += f" {builds} build{'s' if builds != 1 else ''}"
         lines.append(line)
     return discord.Embed(
         title=NAVIGATION_LIST_TITLE, description="\n".join(lines) or None
@@ -510,6 +727,7 @@ async def _ensure_nav_thread(
         nav = await _create_nav_thread(
             forum, warframe_name, build_navigation_embed(warframe_name, [])
         )
+    _remember_thread(nav, parent_id=forum.id)
     record["navigation_thread_id"] = nav.id
     config["warframe_forums"][str(forum.id)] = record
     save()
@@ -522,32 +740,16 @@ async def _refresh_forum(
     record: dict,
     *,
     preloaded_active=None,
+    force: bool = False,
 ) -> None:
     warframe_name = record.get("name")
     if not warframe_name:
         return
-    if preloaded_active is not None:
-        active = list(preloaded_active)
-    else:
-        try:
-            all_active = await guild.active_threads()
-            active = [
-                thread
-                for thread in all_active
-                if getattr(thread, "parent_id", None) == forum.id
-            ]
-        except (AttributeError, discord.HTTPException) as e:
-            print(f"Couldn't fetch active threads for {warframe_name}: {e}")
-            active = list(getattr(forum, "threads", None) or [])
-
-    threads_by_id = {thread.id: thread for thread in active}
-    try:
-        async for thread in forum.archived_threads(limit=None):
-            threads_by_id.setdefault(thread.id, thread)
-    except discord.Forbidden as e:
-        print(f"Can't read archived threads for {warframe_name}: {e}")
-    except discord.HTTPException as e:
-        print(f"Couldn't fetch archived threads for {warframe_name}: {e}")
+    threads_by_id = await _load_forum_threads(
+        guild, forum, preloaded_active=preloaded_active, force=force
+    )
+    for thread in threads_by_id.values():
+        _remember_thread(thread, parent_id=forum.id)
 
     all_threads = list(threads_by_id.values())
     nav_name = nav_thread_name(warframe_name)
@@ -562,10 +764,27 @@ async def _refresh_forum(
     build_threads = [
         thread for thread in all_threads if nav is None or thread.id != nav.id
     ]
+    _forum_stats[forum.id] = (
+        len(build_threads),
+        sum(1 for thread in build_threads if "warframe" in _thread_tags(thread)),
+    )
+
+    starter_texts = {}
+    reviewer_ids = {}
+    for thread in build_threads:
+        tags = _thread_tags(thread)
+        if not tags & {"warframe", "weapon", "companion"}:
+            continue
+        starter_texts[thread.id] = await _get_starter_text(thread)
+        if "warframe" in tags:
+            reviewer_ids[thread.id] = await _get_reviewers(thread)
+
     embed = build_navigation_embed(
         warframe_name,
         build_threads,
         sort_order=getattr(forum, "default_sort_order", None),
+        starter_texts=starter_texts,
+        reviewer_ids=reviewer_ids,
     )
 
     if nav is None:
@@ -580,6 +799,7 @@ async def _refresh_forum(
             print(f"Navigation starter message missing for {warframe_name}")
         except discord.HTTPException as e:
             print(f"Couldn't update navigation embed for {warframe_name}: {e}")
+    _remember_thread(nav, parent_id=forum.id)
 
     if record.get("navigation_thread_id") != nav.id:
         record["navigation_thread_id"] = nav.id
@@ -607,6 +827,7 @@ def _update_status(**changes) -> None:
 
 
 async def _sync_forums(bot) -> None:
+    global _base_warframe_names
     source_id = config.get("warframe_source_category_id")
     if not source_id:
         return
@@ -630,6 +851,7 @@ async def _sync_forums(bot) -> None:
         )
         save()
         return
+    _base_warframe_names = list(names)
     source = guild.get_channel(source_id)
     if not isinstance(source, discord.CategoryChannel):
         _update_status(
@@ -749,7 +971,7 @@ async def _refresh_all_forums(bot) -> None:
             active = by_forum.get(forum_id, [])
         try:
             await _refresh_forum(
-                guild, forum, record, preloaded_active=active
+                guild, forum, record, preloaded_active=active, force=True
             )
         except asyncio.CancelledError:
             raise
@@ -827,6 +1049,14 @@ _refresh_all_needed = False
 _worker_task: asyncio.Task | None = None
 
 
+def _is_transient_sync_error(error: Exception) -> bool:
+    if isinstance(error, discord.RateLimited):
+        return True
+    if isinstance(error, discord.HTTPException):
+        return getattr(error, "status", 0) >= 500 or getattr(error, "status", 0) == 429
+    return isinstance(error, (aiohttp.ClientError, TimeoutError, ConnectionError))
+
+
 async def _sync_worker(bot) -> None:
     global _resync_needed, _refresh_all_needed, _worker_task
     try:
@@ -836,14 +1066,28 @@ async def _sync_worker(bot) -> None:
             _resync_needed = False
             _refresh_all_needed = False
             if resync:
-                try:
-                    await _sync_forums(bot)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    print(f"Warframe forum sync failed: {e!r}")
-                    _update_status(running=False, current="", error=str(e))
-                    save()
+                delays = list(SYNC_RETRY_DELAYS)
+                while True:
+                    try:
+                        await _sync_forums(bot)
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        if _is_transient_sync_error(e) and delays:
+                            delay = delays.pop(0)
+                            print(
+                                "Warframe forum sync transient error; retrying in "
+                                f"{delay}s: {e!r}"
+                            )
+                            _update_status(running=True, error=None)
+                            save()
+                            await asyncio.sleep(delay)
+                            continue
+                        print(f"Warframe forum sync failed: {e!r}")
+                        _update_status(running=False, current="", error=str(e))
+                        save()
+                        break
             if refresh_all:
                 try:
                     await _refresh_all_forums(bot)
@@ -983,15 +1227,24 @@ def handle_thread_event(
     record = config["warframe_forums"].get(str(parent_id))
     if not isinstance(record, dict):
         return
-    if getattr(thread, "id", None) == record.get("navigation_thread_id"):
+    if _is_nav_thread(thread, record):
         return
-    if getattr(thread, "name", None) == nav_thread_name(record.get("name", "")):
-        return
+    thread_id = getattr(thread, "id", None)
+    tags = _thread_tags(thread)
+    if not tags:
+        tags = _thread_tags_cache.get(thread_id, set())
+    is_build = "warframe" in tags
+    forum_cache = _forum_threads.get(parent_id)
+    was_cached = forum_cache is not None and thread_id in forum_cache
     if created:
-        _forum_empty[parent_id] = False
+        _remember_thread(thread, parent_id=parent_id)
+        if not was_cached:
+            _update_forum_stats(parent_id, 1, 1 if is_build else 0)
         schedule_navigation_post(bot)
     elif deleted:
-        _forum_empty.pop(parent_id, None)
+        _forget_thread(thread_id)
+        if was_cached:
+            _update_forum_stats(parent_id, -1, -1 if is_build else 0)
         schedule_navigation_post(bot)
     schedule_refresh(bot, parent_id)
 
@@ -999,28 +1252,229 @@ def handle_thread_event(
 def handle_thread_update(bot, before, after) -> None:
     old_parent = getattr(before, "parent_id", None)
     new_parent = getattr(after, "parent_id", None)
-    if (
-        old_parent is not None
-        and old_parent != new_parent
-        and str(old_parent) in config["warframe_forums"]
-    ):
-        schedule_refresh(bot, old_parent)
-    record = (
+    thread_id = getattr(after, "id", None) or getattr(before, "id", None)
+    old_record = (
+        config["warframe_forums"].get(str(old_parent))
+        if old_parent is not None
+        else None
+    )
+    new_record = (
         config["warframe_forums"].get(str(new_parent))
         if new_parent is not None
         else None
     )
-    if isinstance(record, dict):
-        is_nav = getattr(after, "id", None) == record.get(
-            "navigation_thread_id"
-        ) or getattr(after, "name", None) == nav_thread_name(record.get("name", ""))
-        if is_nav and (
-            getattr(after, "archived", False)
-            or not getattr(getattr(after, "flags", None), "pinned", False)
-        ):
-            schedule_refresh(bot, new_parent)
+    if not isinstance(old_record, dict):
+        old_record = None
+    if not isinstance(new_record, dict):
+        new_record = None
+    if old_parent is not None and old_parent != new_parent:
+        if old_record is not None:
+            old_cache = _forum_threads.get(old_parent)
+            was_in_old = old_cache is not None and thread_id in old_cache
+            old_thread = old_cache.get(thread_id) if was_in_old else before
+            old_build = "warframe" in _thread_tags(old_thread)
+            if (
+                not _is_nav_thread(before, old_record)
+                and (old_cache is None or was_in_old)
+            ):
+                _update_forum_stats(old_parent, -1, -1 if old_build else 0)
+                schedule_navigation_post(bot)
+            for cached in _forum_threads.values():
+                cached.pop(thread_id, None)
+            schedule_refresh(bot, old_parent)
+        if new_record is None:
+            _forget_thread(thread_id)
             return
-    handle_thread_event(bot, after)
+    if new_record is not None:
+        if _is_nav_thread(after, new_record):
+            _remember_thread(after, parent_id=new_parent)
+            if (
+                getattr(after, "archived", False)
+                or not getattr(getattr(after, "flags", None), "pinned", False)
+            ):
+                schedule_refresh(bot, new_parent)
+            return
+        new_cache = _forum_threads.get(new_parent)
+        already_in_new = new_cache is not None and thread_id in new_cache
+        same_parent = old_parent == new_parent
+        if same_parent:
+            cached_thread = new_cache.get(thread_id) if new_cache is not None else None
+            old_thread = cached_thread if cached_thread is not None else before
+            old_build = "warframe" in _thread_tags(old_thread)
+        else:
+            old_build = False
+        new_build = "warframe" in _thread_tags(after)
+        _remember_thread(after, parent_id=new_parent)
+        if same_parent:
+            if old_build != new_build:
+                _update_forum_stats(
+                    new_parent, 0, (1 if new_build else 0) - (1 if old_build else 0)
+                )
+                schedule_navigation_post(bot)
+        elif not already_in_new:
+            _update_forum_stats(new_parent, 1, 1 if new_build else 0)
+            schedule_navigation_post(bot)
+        schedule_refresh(bot, new_parent)
+        return
+
+
+def _message_thread_parent(thread) -> int | None:
+    parent_id = getattr(thread, "parent_id", None)
+    if parent_id is None:
+        return None
+    record = config["warframe_forums"].get(str(parent_id))
+    if not isinstance(record, dict) or _is_nav_thread(thread, record):
+        return None
+    return parent_id
+
+
+def handle_message(bot, message) -> None:
+    channel = getattr(message, "channel", None)
+    if not isinstance(channel, discord.Thread):
+        return
+    parent_id = _message_thread_parent(channel)
+    if parent_id is None:
+        return
+    thread_id = getattr(channel, "id", None)
+    message_id = getattr(message, "id", None)
+    if thread_id is None or message_id is None:
+        return
+    _remember_thread(channel, parent_id=parent_id)
+    owner_id = getattr(channel, "owner_id", None)
+    if message_id == thread_id:
+        _starter_cache[thread_id] = _flavour_text(getattr(message, "content", None))
+        _reviewer_cache[thread_id] = (
+            message_id,
+            _extract_reviewers(message, owner_id),
+        )
+        schedule_refresh(bot, parent_id)
+        return
+    _reviewer_cache[thread_id] = (
+        message_id,
+        _extract_reviewers(message, owner_id),
+    )
+    tags = _thread_tags(channel)
+    if not tags:
+        tags = _thread_tags_cache.get(thread_id, set())
+    if "warframe" in tags:
+        schedule_refresh(bot, parent_id)
+
+
+def handle_message_edit(bot, before, after) -> None:
+    channel = getattr(after, "channel", None)
+    if not isinstance(channel, discord.Thread):
+        return
+    parent_id = _message_thread_parent(channel)
+    if parent_id is None:
+        return
+    thread_id = getattr(channel, "id", None)
+    message_id = getattr(after, "id", None)
+    if thread_id is None or message_id is None:
+        return
+    _remember_thread(channel, parent_id=parent_id)
+    owner_id = getattr(channel, "owner_id", None)
+    if message_id == thread_id:
+        text = _flavour_text(getattr(after, "content", None))
+        if _starter_cache.get(thread_id, _UNSET) != text:
+            _starter_cache[thread_id] = text
+            schedule_refresh(bot, parent_id)
+    cached = _reviewer_cache.get(thread_id)
+    if cached is not None and cached[0] == message_id:
+        ids = _extract_reviewers(after, owner_id)
+        if ids != cached[1]:
+            _reviewer_cache[thread_id] = (message_id, ids)
+            tags = _thread_tags(channel)
+            if not tags:
+                tags = _thread_tags_cache.get(thread_id, set())
+            if "warframe" in tags:
+                schedule_refresh(bot, parent_id)
+
+
+def handle_raw_message_delete(bot, payload) -> None:
+    thread_id = getattr(payload, "channel_id", None)
+    message_id = getattr(payload, "message_id", None)
+    if thread_id is None or message_id is None:
+        return
+    parent_id = _thread_parents.get(thread_id)
+    if parent_id is None or str(parent_id) not in config["warframe_forums"]:
+        return
+    needs_refresh = False
+    if message_id == thread_id:
+        _starter_cache.pop(thread_id, None)
+        needs_refresh = True
+    cached = _reviewer_cache.get(thread_id)
+    if cached is not None and cached[0] == message_id:
+        _reviewer_cache.pop(thread_id, None)
+        tags = _thread_tags_cache.get(thread_id)
+        if tags is None or "warframe" in tags:
+            needs_refresh = True
+    if needs_refresh:
+        schedule_refresh(bot, parent_id)
+
+
+async def handle_raw_message_edit(bot, payload) -> None:
+    # on_message_edit only fires for messages in discord.py's cache. Starter and
+    # last messages loaded before a restart aren't cached, so fetch those edits.
+    if getattr(payload, "cached_message", None) is not None:
+        return
+    thread_id = getattr(payload, "channel_id", None)
+    message_id = getattr(payload, "message_id", None)
+    if thread_id is None or message_id is None:
+        return
+    parent_id = _thread_parents.get(thread_id)
+    if parent_id is None or str(parent_id) not in config["warframe_forums"]:
+        return
+    cached = _reviewer_cache.get(thread_id)
+    if message_id != thread_id and not (
+        cached is not None and cached[0] == message_id
+    ):
+        return
+    tags = _thread_tags_cache.get(thread_id)
+    if message_id != thread_id and tags is not None and "warframe" not in tags:
+        return
+    thread = _forum_threads.get(parent_id, {}).get(thread_id)
+    if thread is None:
+        return
+    try:
+        message = await thread.fetch_message(message_id)
+    except discord.HTTPException:
+        return
+    handle_message_edit(bot, message, message)
+
+
+async def warframe_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[discord.app_commands.Choice[str]]:
+    current = current.casefold()
+    names = set(_base_warframe_names)
+    for record in config["warframe_forums"].values():
+        if isinstance(record, dict) and isinstance(record.get("name"), str):
+            names.add(record["name"])
+    matches = [
+        discord.app_commands.Choice(name=name, value=name)
+        for name in sorted(names)
+        if current in name.casefold()
+    ]
+    matches.sort(key=lambda choice: not choice.name.casefold().startswith(current))
+    return matches[:25]
+
+
+def resolve_warframe_forum(name: str) -> tuple[str, int] | None:
+    query = name.strip().casefold()
+    if not query:
+        return None
+    for key, record in config["warframe_forums"].items():
+        if not isinstance(record, dict):
+            continue
+        forum_name = record.get("name")
+        if not isinstance(forum_name, str) or forum_name.casefold() != query:
+            continue
+        try:
+            forum_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        return forum_name, forum_id
+    return None
 
 
 def handle_channel_update(bot, before, after) -> None:

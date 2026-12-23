@@ -617,7 +617,10 @@ class LfgSetupView(discord.ui.View):
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red, row=4)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.stop()
-        await interaction.response.delete_message()
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Post LFG", style=discord.ButtonStyle.green, row=4)
     async def post(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

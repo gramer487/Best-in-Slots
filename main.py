@@ -375,6 +375,7 @@ async def status_task():
 @bot.event
 async def on_message(message: discord.Message):
     """DM modmail, channel lockdown and the $close command inside LFG threads."""
+    warframe_forums.handle_message(bot, message)
     if message.author.bot:
         return
     if message.guild is None:
@@ -480,6 +481,24 @@ async def on_thread_delete(thread: discord.Thread):
 
 
 @bot.event
+async def on_message_edit(before: discord.Message, after: discord.Message):
+    """Keep Warframe navigation flavour text and reviewer mentions up to date."""
+    warframe_forums.handle_message_edit(bot, before, after)
+
+
+@bot.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
+    """Catch edits to cached-out Warframe starter or last messages."""
+    await warframe_forums.handle_raw_message_edit(bot, payload)
+
+
+@bot.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
+    """Refresh Warframe navigation when a starter or last message is deleted."""
+    warframe_forums.handle_raw_message_delete(bot, payload)
+
+
+@bot.event
 async def on_guild_channel_update(before, after):
     """Keep generated Warframe forums synced to the source category's permissions."""
     warframe_forums.handle_channel_update(bot, before, after)
@@ -498,6 +517,27 @@ async def setup(interaction: discord.Interaction, ephemeral: bool = True):
         "**Setup** — what do you want to configure?",
         view=SetupMenuView(interaction.guild),
         ephemeral=ephemeral,
+    )
+
+
+@bot.tree.command(name="warframe", description="Link to a Warframe's build forum")
+@app_commands.describe(
+    warframe="Warframe name",
+    public="Show the link to everyone (default: no, only you can see it)",
+)
+@app_commands.autocomplete(warframe=warframe_forums.warframe_autocomplete)
+async def warframe(
+    interaction: discord.Interaction, warframe: str, public: bool = False
+) -> None:
+    resolved = warframe_forums.resolve_warframe_forum(warframe)
+    if resolved is None:
+        await interaction.response.send_message(
+            "That Warframe doesn't have a forum yet.", ephemeral=True
+        )
+        return
+    name, forum_id = resolved
+    await interaction.response.send_message(
+        f"**{name}** — <#{forum_id}>", ephemeral=not public
     )
 
 
