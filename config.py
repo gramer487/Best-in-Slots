@@ -44,7 +44,7 @@ _DEFAULTS = {
     "application_submissions": {},  # str(thread_id) -> submission record + status
     "tags": {},  # str(name) -> {"content", "author_id", "created": iso, "uses"}
     "vc_hub_channel_id": None,  # voice channel that creates a personal channel on join
-    "vc_log_channel_id": None,  # channel that receives voice create/button activity
+    "vc_log_channel_id": None,  # text channel/forum thread for voice create/button activity
     "vc_mod_role_id": None,  # role that is immune to blacklists and can always join
     "voice_channels": {},  # str(channel_id) -> {"owner_id", "panel_message_id", "log_message_id"}
     "giveaway_channel_id": None,  # default channel giveaways are posted in

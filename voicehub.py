@@ -28,15 +28,37 @@ async def _allow_voice(channel: discord.VoiceChannel, target) -> None:
     await channel.set_permissions(target, overwrite=overwrite)
 
 
+def _is_valid_log_channel(channel) -> bool:
+    if isinstance(channel, discord.TextChannel):
+        return True
+    return isinstance(channel, discord.Thread) and isinstance(
+        channel.parent, discord.ForumChannel
+    )
+
+
+async def _resolve_log_channel(guild: discord.Guild, channel_id: int | None):
+    if not channel_id:
+        return None
+    channel = guild.get_channel_or_thread(channel_id)
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except discord.HTTPException:
+            return None
+    return channel if _is_valid_log_channel(channel) else None
+
+
 async def _log(channel: discord.VoiceChannel, entry: dict, text: str) -> None:
     """Append an event to the channel's log embed, editing the same message each time."""
-    log_channel = (
-        channel.guild.get_channel(config["vc_log_channel_id"])
-        if config["vc_log_channel_id"]
-        else None
-    )
+    log_channel = await _resolve_log_channel(channel.guild, config["vc_log_channel_id"])
     if log_channel is None:
         return
+    if isinstance(log_channel, discord.Thread) and log_channel.archived:
+        try:
+            await log_channel.edit(archived=False)
+        except discord.HTTPException as e:
+            print(f"Couldn't unarchive the voice log thread: {e}")
+            return
     events = entry.setdefault("log", [])
     events.append(text)
     embed = discord.Embed(
@@ -608,7 +630,7 @@ class LogChannelIdModal(discord.ui.Modal, title="Set log channel by ID"):
             )
             return
         guild = interaction.guild
-        channel = guild.get_channel(channel_id)
+        channel = guild.get_channel_or_thread(channel_id)
         if channel is None:
             try:
                 channel = await guild.fetch_channel(channel_id)
@@ -617,9 +639,9 @@ class LogChannelIdModal(discord.ui.Modal, title="Set log channel by ID"):
                     "I can't find a channel with that ID.", ephemeral=True
                 )
                 return
-        if not isinstance(channel, discord.TextChannel):
+        if not _is_valid_log_channel(channel):
             await interaction.response.send_message(
-                "That channel isn't a text channel.", ephemeral=True
+                "That channel isn't a text channel or a forum thread.", ephemeral=True
             )
             return
         self.setup.log_override = channel
@@ -647,14 +669,15 @@ class VoiceSetupView(AdminOnlyView):
             row=0,
             default_values=hub_default,
         )
-        log_default = (
-            [guild.get_channel(config["vc_log_channel_id"])]
-            if config["vc_log_channel_id"] and guild.get_channel(config["vc_log_channel_id"])
-            else []
+        existing_log = (
+            guild.get_channel_or_thread(config["vc_log_channel_id"])
+            if config["vc_log_channel_id"]
+            else None
         )
+        log_default = [existing_log] if _is_valid_log_channel(existing_log) else []
         self.log_select = discord.ui.ChannelSelect(
-            placeholder="Channel for voice logs (optional)",
-            channel_types=[discord.ChannelType.text],
+            placeholder="Text channel or forum thread for voice logs (optional)",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.public_thread],
             min_values=0,
             max_values=1,
             row=1,
@@ -730,7 +753,18 @@ class VoiceSetupView(AdminOnlyView):
             log_channel = self.log_override
         else:
             logs = self.log_select.values or self.log_select.default_values
-            log_channel = guild.get_channel(logs[0].id) if logs else None
+            if logs:
+                log_channel = await _resolve_log_channel(guild, logs[0].id)
+                if log_channel is None:
+                    await interaction.response.send_message(
+                        "That log channel doesn't exist or isn't a text channel or forum thread.",
+                        ephemeral=True,
+                    )
+                    return
+            else:
+                log_channel = await _resolve_log_channel(
+                    guild, config["vc_log_channel_id"]
+                )
         old_role_id = config["vc_mod_role_id"]
         config["vc_hub_channel_id"] = hub.id
         config["vc_log_channel_id"] = log_channel.id if log_channel else None
