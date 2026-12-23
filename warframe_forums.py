@@ -1611,6 +1611,64 @@ class WarframeForumsSetupView(AdminOnlyView):
         )
 
     @discord.ui.button(
+        label="Generate test forum", style=discord.ButtonStyle.blurple, row=3
+    )
+    async def generate_test_forum(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        choices = self.category_select.values or self.category_select.default_values
+        if not choices:
+            await interaction.response.send_message(
+                "Pick a category first.", ephemeral=True
+            )
+            return
+        category = self.guild.get_channel(choices[0].id)
+        if not isinstance(category, discord.CategoryChannel):
+            await interaction.response.send_message(
+                "That category no longer exists — pick it again.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        test_name = "Test"
+        forum = next(
+            (
+                channel
+                for channel in self.guild.channels
+                if isinstance(channel, discord.ForumChannel)
+                and channel.category_id == category.id
+                and channel.name == test_name
+            ),
+            None,
+        )
+        try:
+            if forum is None:
+                forum = await _create_forum(
+                    self.guild, category, test_name, category.overwrites
+                )
+            else:
+                forum = await _ensure_tags(self.guild, forum)
+            record = config["warframe_forums"].get(str(forum.id))
+            if not isinstance(record, dict):
+                record = {"name": test_name, "navigation_thread_id": None}
+                config["warframe_forums"][str(forum.id)] = record
+                save()
+            else:
+                record["name"] = test_name
+            await _refresh_forum(self.guild, forum, record)
+        except discord.HTTPException as e:
+            await interaction.followup.send(
+                f"Couldn't create the test forum: {e}", ephemeral=True
+            )
+            return
+        schedule_navigation_post(interaction.client)
+        nav_id = record.get("navigation_thread_id")
+        nav_link = f"<#{nav_id}>" if nav_id else "the navigation thread"
+        await interaction.followup.send(
+            f"Created test forum {forum.mention} with pinned {nav_link}.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
         label="Save & generate", style=discord.ButtonStyle.green, row=2
     )
     async def save(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
