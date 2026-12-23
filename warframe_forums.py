@@ -20,6 +20,7 @@ CATEGORY_CHANNEL_LIMIT = 50
 MIN_SOURCE_SLOTS = 34  # the 67 base Warframes split 34/33
 NAV_SUFFIX = " Navigation + Introduction"
 NAVIGATION_LIST_TITLE = "Warframe builds"
+TEST_FORUM_NAME = "Test"
 REFRESH_DEBOUNCE = 2.0
 SYNC_RETRY_DELAYS = (5, 15, 30, 60)
 _base_warframe_names: list[str] = []
@@ -434,6 +435,8 @@ async def build_forum_list_embeds(guild: discord.Guild) -> list[discord.Embed]:
     entries = []
     for key, record in config["warframe_forums"].items():
         if not isinstance(record, dict) or not record.get("name"):
+            continue
+        if record.get("test") or record.get("name") == TEST_FORUM_NAME:
             continue
         try:
             forum_id = int(key)
@@ -1629,7 +1632,7 @@ class WarframeForumsSetupView(AdminOnlyView):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        test_name = "Test"
+        test_name = TEST_FORUM_NAME
         forum = next(
             (
                 channel
@@ -1649,11 +1652,17 @@ class WarframeForumsSetupView(AdminOnlyView):
                 forum = await _ensure_tags(self.guild, forum)
             record = config["warframe_forums"].get(str(forum.id))
             if not isinstance(record, dict):
-                record = {"name": test_name, "navigation_thread_id": None}
+                record = {
+                    "name": test_name,
+                    "navigation_thread_id": None,
+                    "test": True,
+                }
                 config["warframe_forums"][str(forum.id)] = record
                 save()
             else:
                 record["name"] = test_name
+                record["test"] = True
+                save()
             await _refresh_forum(self.guild, forum, record)
         except discord.HTTPException as e:
             await interaction.followup.send(
