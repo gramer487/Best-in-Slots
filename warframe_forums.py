@@ -842,7 +842,10 @@ async def refresh_forum(bot, forum_id: int) -> None:
     forum = guild.get_channel(forum_id)
     if not isinstance(record, dict) or not isinstance(forum, discord.ForumChannel):
         return
+    previous = _forum_stats.get(forum_id)
     await _refresh_forum(guild, forum, record)
+    if _forum_stats.get(forum_id) != previous:
+        schedule_navigation_post(bot)
 
 
 def _update_status(**changes) -> None:
@@ -981,6 +984,7 @@ async def _refresh_all_forums(bot) -> None:
         for thread in active_all:
             by_forum.setdefault(getattr(thread, "parent_id", None), []).append(thread)
 
+    stats_changed = False
     for key in list(config["warframe_forums"]):
         record = config["warframe_forums"].get(key)
         if not isinstance(record, dict):
@@ -996,6 +1000,7 @@ async def _refresh_all_forums(bot) -> None:
             active = list(getattr(forum, "threads", None) or [])
         else:
             active = by_forum.get(forum_id, [])
+        previous = _forum_stats.get(forum_id)
         try:
             await _refresh_forum(
                 guild, forum, record, preloaded_active=active, force=True
@@ -1004,6 +1009,11 @@ async def _refresh_all_forums(bot) -> None:
             raise
         except Exception as e:
             print(f"Warframe navigation refresh failed for {key}: {e!r}")
+            continue
+        if _forum_stats.get(forum_id) != previous:
+            stats_changed = True
+    if stats_changed:
+        schedule_navigation_post(bot)
 
 
 async def update_navigation_post(bot) -> None:
@@ -1298,8 +1308,7 @@ def handle_thread_update(bot, before, after) -> None:
         if old_record is not None:
             old_cache = _forum_threads.get(old_parent)
             was_in_old = old_cache is not None and thread_id in old_cache
-            old_thread = old_cache.get(thread_id) if was_in_old else before
-            old_build = "warframe" in _thread_tags(old_thread)
+            old_build = "warframe" in _thread_tags(before)
             if (
                 not _is_nav_thread(before, old_record)
                 and (old_cache is None or was_in_old)
@@ -1325,9 +1334,7 @@ def handle_thread_update(bot, before, after) -> None:
         already_in_new = new_cache is not None and thread_id in new_cache
         same_parent = old_parent == new_parent
         if same_parent:
-            cached_thread = new_cache.get(thread_id) if new_cache is not None else None
-            old_thread = cached_thread if cached_thread is not None else before
-            old_build = "warframe" in _thread_tags(old_thread)
+            old_build = "warframe" in _thread_tags(before)
         else:
             old_build = False
         new_build = "warframe" in _thread_tags(after)
