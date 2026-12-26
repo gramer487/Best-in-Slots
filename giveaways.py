@@ -1556,6 +1556,9 @@ def build_points_embed(user_id: int) -> discord.Embed:
     embed = discord.Embed(title="Giveaway points", color=discord.Color(GOLD))
     embed.description = f"<@{user_id}>"
     embed.add_field(name="Points", value=str(points_for(user_id)), inline=True)
+    embed.add_field(
+        name="Activity points", value=str(activity_points_for(user_id)), inline=True
+    )
     embed.add_field(name="Giveaways hosted", value=str(hosted), inline=True)
     embed.set_footer(text="Points are added when a giveaway is marked done.")
     return embed
