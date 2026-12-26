@@ -35,9 +35,9 @@ _activity_dirty = False
 _entry_cache: dict[str, set[int]] = {}
 _dirty: set[str] = set()
 
-# Discord allows five message edits per five seconds per channel. All giveaway edits
-# (ticks, ends, rerolls) queue behind one per-channel throttle here.
-_EDIT_SPACING = 1.5
+# Discord limits writes (sends and edits) per channel. All giveaway writes
+# (ticks, ends, rerolls, log posts) queue behind one per-channel throttle here.
+_EDIT_SPACING = 2.0
 _last_edit: dict[int, float] = {}
 
 
@@ -247,9 +247,9 @@ def _is_due(giveaway: dict, now: dt.datetime) -> bool:
 
 
 async def _pace(channel_id: int) -> None:
-    """Reserve the next edit slot for a channel, sleeping until it arrives.
+    """Reserve the next write slot for a channel, sleeping until it arrives.
 
-    The reservation is made before awaiting, so two edits triggered at once
+    The reservation is made before awaiting, so two writes triggered at once
     (for example a tick and a manager ending a giveaway) queue up spaced out
     instead of firing together and eating a 429.
     """
@@ -343,6 +343,7 @@ async def log_giveaway(
     )
     if channel is None:
         return None
+    await _pace(channel.id)
     try:
         return await channel.send(embed=build_log_embed(giveaway), file=file)
     except discord.HTTPException:
@@ -356,9 +357,9 @@ async def _refresh_log(bot: discord.Client, giveaway: dict) -> None:
     )
     if channel is None or not giveaway.get("log_message_id"):
         return
-    await _pace(channel.id)
     try:
         message = await channel.fetch_message(giveaway["log_message_id"])
+        await _pace(channel.id)
         await message.edit(embed=build_log_embed(giveaway))
     except discord.HTTPException:
         pass
@@ -387,6 +388,7 @@ async def log_giveaway_edit(
     embed.add_field(name="Edited by", value=f"<@{editor.id}>", inline=True)
     for label, old, new in changes:
         embed.add_field(name=label, value=f"{old} → {new}"[:1024], inline=False)
+    await _pace(channel.id)
     try:
         await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException:
@@ -448,6 +450,7 @@ async def _post_winners_reply(
     if channel is not None and giveaway.get("message_id"):
         reference = channel.get_partial_message(giveaway["message_id"])
         allowed = _winners_allowed_mentions(giveaway)
+        await _pace(channel.id)
         try:
             reply = await channel.send(
                 reference=reference,
@@ -456,6 +459,7 @@ async def _post_winners_reply(
                 allowed_mentions=allowed,
             )
         except discord.HTTPException:
+            await _pace(channel.id)
             try:
                 reply = await channel.send(
                     content=build_winners_text(giveaway),
@@ -1493,6 +1497,7 @@ async def giveaway_create(
         giveaway["image"] = f"attachment://{image.filename}"
         image_file = discord.File(io.BytesIO(data), filename=image.filename)
         log_file = discord.File(io.BytesIO(data), filename=image.filename)
+    await _pace(target.id)
     try:
         message = await target.send(
             content=role.mention if role else None,

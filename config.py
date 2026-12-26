@@ -42,7 +42,9 @@ _DEFAULTS = {
     "applications_log_channel_id": None,  # channel that logs approved applications
     "applications": {},  # str(app_id) -> app definition + panel_message_id
     "application_submissions": {},  # str(thread_id) -> submission record + status
-    "tags": {},  # str(name) -> {"content", "author_id", "created": iso, "uses"}
+    "tags": {},  # str(name) -> {"content", "author_id", "created": iso, "uses",
+                 #                "periodic"?: {"interval": seconds, "channel_id"?,
+                 #                              "next_post"?, "last_message_id"?}}
     "vc_hub_channel_id": None,  # voice channel that creates a personal channel on join
     "vc_log_channel_id": None,  # text channel/forum thread for voice create/button activity
     "vc_mod_role_id": None,  # role that is immune to blacklists and can always join

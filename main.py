@@ -237,6 +237,8 @@ async def on_ready():
         check_modmail_closes.start()
     if not giveaway_tick.is_running():
         giveaway_tick.start()
+    if not tag_periodic_tick.is_running():
+        tag_periodic_tick.start()
     if not patchnote_tick.is_running():
         patchnote_tick.start()
     if not server_tag_role.is_running():
@@ -308,6 +310,12 @@ async def check_modmail_closes():
 async def giveaway_tick():
     """Batch giveaway entries, refresh their counts and end giveaways when due."""
     await giveaways.tick(bot)
+
+
+@tasks.loop(seconds=1)
+async def tag_periodic_tick():
+    """Post active periodic tags when their interval is due."""
+    await tags.periodic_tick(bot)
 
 
 @tasks.loop(seconds=60)

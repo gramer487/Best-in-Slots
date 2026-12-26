@@ -22,6 +22,8 @@ TRIGGER_PREFIX = "."
 # Fixed audit-log channel: every tag create/edit/delete is posted here. Usage isn't.
 TAG_LOG_CHANNEL_ID = 1567214449478336553
 TAG_COOLDOWN_SECONDS = 5
+INTERVAL_RE = re.compile(r"^(\d+)\s*([smhd])$", re.IGNORECASE)
+INTERVAL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # user_id -> monotonic time of the last tag use; one cooldown shared by all tags.
 _tag_last_use: dict[int, float] = {}
 
@@ -55,6 +57,33 @@ def normalize_name(name: str) -> str | None:
     """Lowercase a tag name, or return None if it isn't usable."""
     name = name.strip().casefold()
     return name if NAME_RE.fullmatch(name) else None
+
+
+def parse_interval(text: str) -> int | None:
+    """Parse an interval like '1s', '5m', '1h' or '1d' into seconds."""
+    match = INTERVAL_RE.fullmatch(text.strip())
+    if match is None:
+        return None
+    seconds = int(match.group(1)) * INTERVAL_UNITS[match.group(2).lower()]
+    return seconds if seconds > 0 else None
+
+
+def format_interval(seconds: int) -> str:
+    """Render seconds in the shortest single unit used for tag intervals."""
+    for suffix, unit in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        if seconds % unit == 0:
+            return f"{seconds // unit}{suffix}"
+    return f"{seconds}s"
+
+
+def _periodic_config(entry: dict) -> dict | None:
+    periodic = entry.get("periodic")
+    if not isinstance(periodic, dict):
+        return None
+    interval = periodic.get("interval")
+    if not isinstance(interval, int) or interval <= 0:
+        return None
+    return periodic
 
 
 def _can_manage(user: discord.abc.User, entry: dict) -> bool:
@@ -121,6 +150,16 @@ def build_tag_embed(
         value=f"@{role.name} and above" if role else "Everyone",
         inline=True,
     )
+    periodic = _periodic_config(entry)
+    if periodic is None:
+        periodic_text = "Off"
+    else:
+        periodic_text = f"Every {format_interval(periodic['interval'])}"
+        if periodic.get("channel_id"):
+            periodic_text += f" (active in <#{periodic['channel_id']}>)"
+        else:
+            periodic_text += " (stopped)"
+    embed.add_field(name="Periodic", value=periodic_text, inline=True)
     return embed
 
 
@@ -177,13 +216,111 @@ async def _post_tag(
     if ping_user_id is not None:
         content = f"<@{ping_user_id}> {content}"
     try:
-        await channel.send(content, allowed_mentions=allowed)
+        message = await channel.send(content, allowed_mentions=allowed)
     except discord.HTTPException as e:
         print(f"Couldn't post tag .{name}: {e}")
         return False
+    periodic = _periodic_config(entry)
+    if periodic is not None and getattr(message, "id", None) is not None:
+        periodic["last_message_id"] = message.id
     entry["uses"] = entry.get("uses", 0) + 1
     save()
     return True
+
+
+def _periodic_active(entry: dict) -> bool:
+    periodic = _periodic_config(entry)
+    return bool(periodic and periodic.get("channel_id"))
+
+
+def _stop_periodic(entry: dict) -> None:
+    periodic = _periodic_config(entry)
+    if periodic is not None:
+        periodic.pop("channel_id", None)
+        periodic.pop("next_post", None)
+        periodic.pop("last_message_id", None)
+
+
+def _last_message_is_tag(
+    channel, entry: dict, periodic: dict, bot: discord.Client
+) -> bool:
+    last = getattr(channel, "last_message", None)
+    if last is not None:
+        if periodic.get("last_message_id") == getattr(last, "id", None):
+            return True
+        user = getattr(bot, "user", None)
+        return (
+            user is not None
+            and getattr(getattr(last, "author", None), "id", None) == user.id
+            and getattr(last, "content", None) == entry["content"]
+        )
+    last_id = getattr(channel, "last_message_id", None)
+    return last_id is not None and periodic.get("last_message_id") == last_id
+
+
+async def _start_periodic(
+    channel, name: str, entry: dict, ping_user_id: int | None = None
+) -> bool:
+    periodic = _periodic_config(entry)
+    if periodic is None:
+        return False
+    periodic["channel_id"] = channel.id
+    periodic["next_post"] = time.time() + periodic["interval"]
+    save()
+    if await _post_tag(channel, name, entry, ping_user_id=ping_user_id):
+        return True
+    _stop_periodic(entry)
+    save()
+    return False
+
+
+async def periodic_tick(bot: discord.Client) -> None:
+    """Post active periodic tags when their interval is due."""
+    now = time.time()
+    changed = False
+    for name, entry in list(config["tags"].items()):
+        periodic = _periodic_config(entry)
+        if periodic is None or not periodic.get("channel_id"):
+            continue
+        paused = periodic.get("next_post") is None
+        if not paused:
+            try:
+                next_post = float(periodic["next_post"])
+            except (TypeError, ValueError):
+                next_post = 0.0
+            if now < next_post:
+                continue
+        channel_id = int(periodic["channel_id"])
+        channel = bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden):
+                _stop_periodic(entry)
+                changed = True
+                continue
+            except discord.HTTPException:
+                continue
+        if _last_message_is_tag(channel, entry, periodic, bot):
+            if not paused:
+                # Pause instead of letting the interval elapse while the tag
+                # is still the latest message, so the next interval starts
+                # only once someone posts again.
+                periodic.pop("next_post", None)
+                changed = True
+            continue
+        if paused:
+            # Activity resumed while the tag was last: wait a full interval
+            # from this message before posting again.
+            periodic["next_post"] = time.time() + periodic["interval"]
+            changed = True
+            continue
+        await _post_tag(channel, name, entry)
+        if periodic.get("channel_id"):
+            periodic["next_post"] = time.time() + periodic["interval"]
+        changed = True
+    if changed:
+        save()
 
 
 async def handle_message(message: discord.Message) -> bool:
@@ -206,6 +343,11 @@ async def handle_message(message: discord.Message) -> bool:
         return False
     if not _can_use(message.author, entry):
         return True  # restricted tag — ignore the trigger silently
+    if _periodic_active(entry):
+        _stop_periodic(entry)
+        save()
+        await message.channel.send(f"Periodic posting for **.{name}** stopped.")
+        return True
     if _cooldown_remaining(message.author):
         return True  # on cooldown — ignore it as well
     _tag_last_use[message.author.id] = time.monotonic()
@@ -231,7 +373,12 @@ async def handle_message(message: discord.Message) -> bool:
                 "pick a text channel or thread."
             )
             return True
-    posted = await _post_tag(channel, name, entry, ping_user_id=ping_user_id)
+    if _periodic_config(entry) is not None:
+        posted = await _start_periodic(
+            channel, name, entry, ping_user_id=ping_user_id
+        )
+    else:
+        posted = await _post_tag(channel, name, entry, ping_user_id=ping_user_id)
     if not posted and channel is not message.channel:
         await message.channel.send(
             f"I couldn't post `.{name}` in {channel.mention} — check my permissions there."
@@ -357,6 +504,13 @@ async def tag_use(
             "This tag is restricted to a higher role.", ephemeral=True
         )
         return
+    if _periodic_active(entry):
+        _stop_periodic(entry)
+        save()
+        await interaction.response.send_message(
+            f"Periodic posting for **.{normalized}** stopped.", ephemeral=True
+        )
+        return
     remaining = _cooldown_remaining(interaction.user)
     if remaining:
         await interaction.response.send_message(
@@ -373,13 +527,23 @@ async def tag_use(
         return
     target = channel if channel is not None else interaction.channel
     await interaction.response.defer(ephemeral=True)
-    posted = await _post_tag(
-        target, normalized, entry, ping_user_id=mention.id if mention else None
-    )
-    if posted:
-        await interaction.followup.send(
-            f"Posted **.{normalized}** in {target.mention}.", ephemeral=True
+    ping_user_id = mention.id if mention else None
+    periodic = _periodic_config(entry)
+    if periodic is not None:
+        posted = await _start_periodic(
+            target, normalized, entry, ping_user_id=ping_user_id
         )
+        success_text = (
+            f"Started periodic **.{normalized}** in {target.mention} "
+            f"every {format_interval(periodic['interval'])}."
+        )
+    else:
+        posted = await _post_tag(
+            target, normalized, entry, ping_user_id=ping_user_id
+        )
+        success_text = f"Posted **.{normalized}** in {target.mention}."
+    if posted:
+        await interaction.followup.send(success_text, ephemeral=True)
     else:
         await interaction.followup.send(
             "I couldn't post the tag — check my permissions in that channel.",
@@ -565,6 +729,66 @@ class RenameTagModal(discord.ui.Modal, title="Rename tag"):
         )
 
 
+class PeriodicTagModal(discord.ui.Modal):
+    """Set or clear how often a tag auto-posts once started."""
+
+    def __init__(self, view: TagManageView):
+        super().__init__(title=f"Periodic .{view.name}"[:45])
+        self.manage_view = view
+        periodic = _periodic_config(config["tags"].get(view.name, {}))
+        self.interval_input = discord.ui.TextInput(
+            label="Interval",
+            style=discord.TextStyle.short,
+            required=False,
+            placeholder="1s, 5m, 1h, 1d — leave empty to turn off",
+            default=format_interval(periodic["interval"]) if periodic else "",
+            max_length=16,
+        )
+        self.add_item(self.interval_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        entry = config["tags"].get(self.manage_view.name)
+        if entry is None:
+            await interaction.response.send_message(
+                "That tag no longer exists.", ephemeral=True
+            )
+            return
+        if not _can_manage(interaction.user, entry):
+            await interaction.response.send_message(
+                "Only the tag's creator, a moderator or an admin can edit it.",
+                ephemeral=True,
+            )
+            return
+        text = str(self.interval_input.value).strip()
+        if not text:
+            entry.pop("periodic", None)
+        else:
+            interval = parse_interval(text)
+            if interval is None:
+                await interaction.response.send_message(
+                    "Interval must look like `1s`, `5m`, `1h` or `1d`.",
+                    ephemeral=True,
+                )
+                return
+            periodic = _periodic_config(entry)
+            if periodic is None:
+                periodic = {"interval": interval}
+            else:
+                old_interval = periodic["interval"]
+                periodic["interval"] = interval
+                if periodic.get("channel_id") and interval != old_interval:
+                    periodic["next_post"] = time.time() + interval
+            entry["periodic"] = periodic
+        save()
+        self.manage_view.refresh_periodic_button()
+        await interaction.response.edit_message(
+            embed=build_tag_embed(
+                self.manage_view.name, entry, interaction.guild
+            ),
+            view=self.manage_view,
+        )
+
+
 class TagManageView(discord.ui.View):
     def __init__(self, name: str):
         super().__init__(timeout=300)
@@ -573,6 +797,15 @@ class TagManageView(discord.ui.View):
             "Ping mentions: on"
             if config["tags"].get(name, {}).get("ping_mentions")
             else "Ping mentions: off"
+        )
+        self.refresh_periodic_button()
+
+    def refresh_periodic_button(self) -> None:
+        periodic = _periodic_config(config["tags"].get(self.name, {}))
+        self.periodic.label = (
+            f"Periodic: {format_interval(periodic['interval'])}"
+            if periodic is not None
+            else "Periodic: off"
         )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -602,6 +835,10 @@ class TagManageView(discord.ui.View):
         await interaction.response.edit_message(
             embed=build_tag_embed(self.name, entry, interaction.guild), view=self
         )
+
+    @discord.ui.button(label="Periodic: off", style=discord.ButtonStyle.grey, row=1)
+    async def periodic(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(PeriodicTagModal(self))
 
     @discord.ui.button(label="Edit", style=discord.ButtonStyle.blurple)
     async def edit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
