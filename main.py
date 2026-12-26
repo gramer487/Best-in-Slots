@@ -384,6 +384,7 @@ async def on_message(message: discord.Message):
             return
         await modmail.handle_dm(message, bot.get_guild(config["guild_id"]))
         return
+    giveaways.handle_message(message)
     if message.channel.id == config["channel_id"] and isinstance(message.channel, discord.TextChannel):
         # The LFG channel only hosts the bot's panels and posts — delete everything else.
         try:

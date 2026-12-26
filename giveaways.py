@@ -7,6 +7,7 @@ import datetime as dt
 import io
 import random
 import re
+import time
 import uuid
 
 import discord
@@ -22,6 +23,12 @@ DONE_PREFIX = "giveaway_done:"
 _DURATION_RE = re.compile(r"^(\d+)\s*([smhd])$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _VALUE_RE = re.compile(r"^(\d+)\s*p?$")
+ACTIVITY_POINTS_REQUIRED = 50
+ACTIVITY_POINT_COOLDOWN = 3.0
+
+# Activity points are batched like entries and flushed by tick().
+_activity_cache: dict[int, dict] | None = None
+_activity_dirty = False
 
 # Entries live in memory until the tick loop persists them: a giveaway can take
 # hundreds of entries in a burst without a config write or embed edit per click.
@@ -63,6 +70,61 @@ def points_for(user_id: int) -> int:
         and giveaway.get("status") == "done"
         and not giveaway.get("points_revoked")
     )
+
+
+def _activity_data() -> dict[int, dict]:
+    global _activity_cache
+    if _activity_cache is None:
+        loaded = {}
+        for user_id, record in (config.get("giveaway_activity") or {}).items():
+            if not isinstance(record, dict):
+                continue
+            try:
+                loaded[int(user_id)] = {
+                    "points": int(record.get("points", 0)),
+                    "last_awarded": float(record.get("last_awarded", 0.0)),
+                }
+            except (TypeError, ValueError):
+                continue
+        _activity_cache = loaded
+    return _activity_cache
+
+
+def activity_points_for(user_id: int) -> int:
+    """Activity points earned from messages in the configured channels."""
+    record = _activity_data().get(user_id)
+    return record["points"] if record else 0
+
+
+def handle_message(message: discord.Message) -> None:
+    """Award one activity point per message, at most one every 3 seconds per user."""
+    global _activity_dirty
+    if message.guild is None or message.author.bot:
+        return
+    channel_ids = config.get("giveaway_activity_channel_ids") or []
+    if message.channel.id not in channel_ids:
+        return
+    now = time.time()
+    records = _activity_data()
+    record = records.setdefault(
+        message.author.id, {"points": 0, "last_awarded": 0.0}
+    )
+    if now - record["last_awarded"] < ACTIVITY_POINT_COOLDOWN:
+        return
+    record["points"] += 1
+    record["last_awarded"] = now
+    _activity_dirty = True
+
+
+def _flush_activity() -> bool:
+    global _activity_dirty
+    if not _activity_dirty or _activity_cache is None:
+        return False
+    config["giveaway_activity"] = {
+        str(user_id): dict(record) for user_id, record in _activity_cache.items()
+    }
+    _activity_dirty = False
+    return True
 
 
 async def apply_host_roles(guild: discord.Guild, user_id: int) -> bool:
@@ -331,8 +393,10 @@ async def log_giveaway_edit(
         pass
 
 
-async def _dm_winners(bot: discord.Client, giveaway: dict) -> None:
-    for user_id in giveaway.get("winners", []):
+async def _dm_winners(
+    bot: discord.Client, giveaway: dict, winners: list[int] | None = None
+) -> None:
+    for user_id in giveaway.get("winners", []) if winners is None else winners:
         try:
             user = bot.get_user(user_id) or await bot.fetch_user(user_id)
             await user.send(f"🎉 You won **{giveaway['title']}**!")
@@ -441,6 +505,8 @@ async def tick(bot: discord.Client) -> None:
             _dirty.discard(giveaway_id)
             changed = True
             await _edit_embed(bot, giveaway)
+    if _flush_activity():
+        changed = True
     if changed:
         save()
 
@@ -490,6 +556,14 @@ class GiveawayEntryView(discord.ui.View):
                 "You can't enter giveaways with your current roles.", ephemeral=True
             )
             return
+        if (
+            config.get("giveaway_activity_gate_enabled")
+            and activity_points_for(interaction.user.id) < ACTIVITY_POINTS_REQUIRED
+        ):
+            await interaction.response.send_message(
+                "You must be more active within the server.", ephemeral=True
+            )
+            return
         entries.add(interaction.user.id)
         _dirty.add(self.giveaway_id)
         await interaction.response.send_message(
@@ -528,7 +602,7 @@ class GiveawayRerollView(discord.ui.View):
         super().__init__(timeout=None)
         self.giveaway_id = giveaway_id
         reroll = discord.ui.Button(
-            label="Reroll winners",
+            label="Reroll",
             emoji="🎲",
             style=discord.ButtonStyle.blurple,
             custom_id=f"{REROLL_PREFIX}{giveaway_id}",
@@ -587,7 +661,7 @@ class GiveawayRerollView(discord.ui.View):
             )
             return
         entries = _entries(self.giveaway_id)
-        past = set(giveaway.get("past_winners", []))
+        past = set(giveaway.get("past_winners", [])) | set(giveaway.get("winners", []))
         eligible = sorted(entries - past)
         if not eligible:
             await interaction.response.send_message(
@@ -595,21 +669,16 @@ class GiveawayRerollView(discord.ui.View):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        winners = random.sample(eligible, min(giveaway["winner_count"], len(eligible)))
-        giveaway["winners"] = winners
-        giveaway["past_winners"] = sorted(past | set(winners))
+        new_winner = random.choice(eligible)
+        giveaway["winners"] = list(giveaway.get("winners", [])) + [new_winner]
+        giveaway["past_winners"] = sorted(past | {new_winner})
         giveaway["entries"] = sorted(entries)
         save()
         await _edit_embed(interaction.client, giveaway)
         await _edit_winners_message(interaction.client, giveaway)
-        await _dm_winners(interaction.client, giveaway)
-        noun = "winner" if len(winners) == 1 else "winners"
+        await _dm_winners(interaction.client, giveaway, [new_winner])
         await interaction.followup.send(
-            "Rerolled — new "
-            + noun
-            + ": "
-            + ", ".join(f"<@{uid}>" for uid in winners),
-            ephemeral=True,
+            f"Rerolled — new winner: <@{new_winner}>", ephemeral=True
         )
 
 
@@ -939,6 +1008,7 @@ class GiveawaySetupView(permissions.AdminOnlyView):
             ("Save setup", discord.ButtonStyle.green, self._save),
             ("Clear ping role", discord.ButtonStyle.secondary, self._clear_ping),
             ("Blacklist role →", discord.ButtonStyle.secondary, self._blacklist),
+            ("Activity & gate →", discord.ButtonStyle.secondary, self._activity),
             ("← Back", discord.ButtonStyle.grey, self._back),
         ):
             button = discord.ui.Button(label=label, style=style, row=4)
@@ -1005,6 +1075,18 @@ class GiveawaySetupView(permissions.AdminOnlyView):
         await interaction.response.edit_message(
             content="**Giveaways setup** — pick the role that cannot enter giveaways.",
             view=GiveawayBlacklistView(self.guild),
+        )
+
+    async def _activity(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(
+            content=(
+                "**Giveaways activity channels** — pick channels where messages earn "
+                "activity points (1 point per message, at most 1 every 3 seconds; "
+                f"{ACTIVITY_POINTS_REQUIRED} points needed to enter giveaways). "
+                "Use the button below to toggle the activity gate; points are "
+                "counted even while it is off."
+            ),
+            view=GiveawayActivityChannelsView(self.guild),
         )
 
 
@@ -1085,6 +1167,103 @@ class GiveawayBlacklistView(permissions.AdminOnlyView):
         await interaction.edit_original_response(
             content="Cleared. Everyone can enter giveaways again.",
             view=GiveawayBlacklistView(self.guild),
+        )
+
+
+class GiveawayActivityChannelsView(permissions.AdminOnlyView):
+    """Giveaway setup page 3: channels where messages earn giveaway entry points."""
+
+    def __init__(self, guild: discord.Guild):
+        super().__init__(timeout=1800)
+        self.guild = guild
+        configured = []
+        for channel_id in config.get("giveaway_activity_channel_ids") or []:
+            channel = guild.get_channel(channel_id)
+            if isinstance(channel, discord.TextChannel):
+                configured.append(channel)
+        self.activity_select = discord.ui.ChannelSelect(
+            placeholder="Channels where messages earn giveaway points",
+            channel_types=[discord.ChannelType.text],
+            min_values=1,
+            max_values=25,
+            row=0,
+            default_values=configured[:25],
+        )
+        self.activity_select.callback = self._ack
+        self.add_item(self.activity_select)
+        gate_enabled = bool(config.get("giveaway_activity_gate_enabled"))
+        self.gate_button = discord.ui.Button(
+            label=f"Activity gate: {'ON' if gate_enabled else 'OFF'}",
+            style=(
+                discord.ButtonStyle.green if gate_enabled else discord.ButtonStyle.grey
+            ),
+            row=1,
+        )
+        self.gate_button.callback = self._toggle_gate
+        self.add_item(self.gate_button)
+        for label, style, callback in (
+            ("Save channels", discord.ButtonStyle.green, self._save),
+            ("Clear channels", discord.ButtonStyle.secondary, self._clear),
+            ("← Giveaways setup", discord.ButtonStyle.grey, self._back),
+        ):
+            button = discord.ui.Button(label=label, style=style, row=1)
+            button.callback = callback
+            self.add_item(button)
+
+    async def _ack(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+
+    async def _toggle_gate(self, interaction: discord.Interaction) -> None:
+        config["giveaway_activity_gate_enabled"] = not bool(
+            config.get("giveaway_activity_gate_enabled")
+        )
+        save()
+        await interaction.response.edit_message(
+            view=GiveawayActivityChannelsView(self.guild)
+        )
+
+    async def _back(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(
+            content=(
+                "**Giveaways setup** — pick the giveaway channel, optional ping role, "
+                "manager role and log channel, then **Save setup**."
+            ),
+            view=GiveawaySetupView(self.guild),
+        )
+
+    async def _save(self, interaction: discord.Interaction) -> None:
+        choices = self.activity_select.values or self.activity_select.default_values
+        if not choices:
+            await interaction.response.send_message(
+                "Pick at least one channel first.", ephemeral=True
+            )
+            return
+        channels = []
+        for choice in choices:
+            channel = self.guild.get_channel(choice.id)
+            if not isinstance(channel, discord.TextChannel):
+                await interaction.response.send_message(
+                    "Something picked here no longer exists — pick it again.",
+                    ephemeral=True,
+                )
+                return
+            channels.append(channel)
+        await interaction.response.defer()
+        config["giveaway_activity_channel_ids"] = [channel.id for channel in channels]
+        save()
+        mentions = ", ".join(channel.mention for channel in channels)
+        await interaction.edit_original_response(
+            content=f"Saved. Messages in {mentions} earn giveaway activity points.",
+            view=GiveawayActivityChannelsView(self.guild),
+        )
+
+    async def _clear(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        config["giveaway_activity_channel_ids"] = []
+        save()
+        await interaction.edit_original_response(
+            content="Cleared. Messages no longer earn giveaway activity points.",
+            view=GiveawayActivityChannelsView(self.guild),
         )
 
 
